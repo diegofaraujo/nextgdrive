@@ -190,6 +190,10 @@ struct Table {
     staged: HashMap<String, Staging>,
     /// Drive files being edited → their staging key.
     staged_by_drive: HashMap<DriveItemId, String>,
+    /// Uploads in flight: staging key → the Drive file it updates, if any.
+    /// Kept apart from `staged`, as a staged file can be deleted or replaced
+    /// while it uploads.
+    uploading: HashMap<String, Option<DriveItemId>>,
     /// Children that exist only on this computer, per folder.
     local_children: HashMap<NodeId, Vec<(String, NodeId)>>,
     next: NodeId,

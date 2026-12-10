@@ -195,6 +195,14 @@ pub struct FakeDrive {
     pub range_calls: AtomicUsize,
     /// Makes every upload fail, as when offline.
     pub fail_uploads: std::sync::atomic::AtomicBool,
+    /// Uploads that reached Drive.
+    pub uploads: AtomicUsize,
+    /// Makes uploads also pause before reading the content, as a resumable
+    /// upload first waits for Drive to open its session.
+    pub slow_sessions: std::sync::atomic::AtomicBool,
+    /// Extra pauses the next upload makes once its content is read, as when
+    /// Drive is slow to answer it.
+    pub next_upload_lag: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -299,6 +307,9 @@ impl FakeDrive {
             children_calls: AtomicUsize::new(0),
             range_calls: AtomicUsize::new(0),
             fail_uploads: std::sync::atomic::AtomicBool::new(false),
+            uploads: AtomicUsize::new(0),
+            slow_sessions: std::sync::atomic::AtomicBool::new(false),
+            next_upload_lag: AtomicUsize::new(0),
         }
     }
 
@@ -620,6 +631,9 @@ impl DriveService for FakeDrive {
         if self.fail_uploads.load(Ordering::Relaxed) {
             return Err(PortError::new("offline"));
         }
+        if self.slow_sessions.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
         let mut bytes = Vec::new();
         let mut buf = [0; 4];
         loop {
@@ -633,7 +647,10 @@ impl DriveService for FakeDrive {
             return Err(PortError::new("size mismatch"));
         }
         // A real upload takes time: let other tasks run meanwhile.
-        tokio::task::yield_now().await;
+        for _ in 0..=self.next_upload_lag.swap(0, Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        self.uploads.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state();
         state.version += 1;
         let item = match target {
