@@ -20,7 +20,7 @@
 ## Features
 
 - **My Drive and Shared Drives**, for **multiple Google accounts**: each account lives in its own folder (`~/GoogleDrive/<email>/My Drive`, `…/Shared drives/<name>`).
-- **Two modes per account:**
+- **Two modes per account** (new accounts start in Stream):
   - **Mirror**: the folders you choose are copied to the computer and kept in sync in both directions.
   - **Stream**: the whole Drive appears in the account folder, and files are downloaded only when opened. Files and folders can be made **available offline**, and the space used by downloaded content is limited and can be cleared.
 - **Safe by default:** nothing is ever deleted permanently in Drive; deleting a file (also from the file manager's trash) sends it to the Google Drive trash. When a file changes on both sides, both versions are kept. Deleting many files at once asks for confirmation.
@@ -76,13 +76,14 @@ Builds from source have no Google API credentials, so you need your own OAuth cl
 ### Usage
 
 ```bash
-nextgdrive account add       # sign in with Google in your browser
+nextgdrive account add       # sign in with Google in your browser; the whole Drive appears in its folder
 nextgdrive account status    # storage usage of each linked account
 nextgdrive account list
 nextgdrive account remove <email>
 ```
 
 ```bash
+nextgdrive config mode <email> mirror    # copy chosen folders instead (or: stream)
 nextgdrive sync folders <email>          # browse drives and folders
 nextgdrive sync select <email> <id>      # sync a folder (and everything in it)
 nextgdrive sync run                      # sync now
@@ -91,7 +92,6 @@ nextgdrive daemon                        # background sync without the graphical
 ```
 
 ```bash
-nextgdrive config mode <email> stream    # show the whole Drive, download on open (or: mirror)
 nextgdrive offline add <path>            # keep a streamed file or folder on this computer
 nextgdrive offline list
 nextgdrive cache show                    # space used by streamed files

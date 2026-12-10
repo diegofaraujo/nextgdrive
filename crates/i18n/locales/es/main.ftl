@@ -117,6 +117,7 @@ cli-account-status-about = Mostrar el uso de almacenamiento de las cuentas vincu
 cli-account-status-email = Solo esta cuenta (predeterminado: todas)
 cli-account-add-open-url = Abre esta dirección en tu navegador para iniciar sesión:
 cli-account-add-waiting = Esperando a que inicies sesión…
+cli-account-add-stream = Todo el Google Drive de la cuenta aparece en { $path } (los archivos se descargan al abrirlos) mientras Next GDrive esté en ejecución: la aplicación, o "nextgdrive daemon". Para copiar carpetas elegidas a este equipo, ejecuta "nextgdrive config mode { $email } mirror".
 cli-account-list-empty = No hay cuentas vinculadas.
 cli-config-about = Mostrar o cambiar la configuración
 cli-config-show-about = Mostrar la configuración actual

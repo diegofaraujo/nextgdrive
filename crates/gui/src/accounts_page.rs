@@ -245,7 +245,12 @@ impl AccountsPage {
         let (finished, weak, add) = (dialog.downgrade(), Rc::downgrade(self), button.clone());
         // Aborting drops the pending authorization, which closes the loopback server.
         let abort = spawn(
-            async move { services.add_account().finish(pending).await },
+            async move {
+                let added = services.add_account().finish(pending).await?;
+                // Streamed (as new accounts are): mounted on the next round.
+                crate::ctx::wake_host().await;
+                Ok(added)
+            },
             move |result| {
                 if let Some(dialog) = finished.upgrade() {
                     dialog.force_close();
@@ -254,8 +259,8 @@ impl AccountsPage {
                 let Some(page) = weak.upgrade() else { return };
                 let i18n = &page.ctx.i18n;
                 match result {
-                    Ok(info) => {
-                        let email = info.account.email.to_string();
+                    Ok(added) => {
+                        let email = added.info.account.email.to_string();
                         page.ctx
                             .toast(&i18n.tr_args("account-added", [("email", email.into())]));
                         page.refresh();

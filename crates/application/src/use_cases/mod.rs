@@ -11,7 +11,7 @@ mod sync;
 mod sync_mode;
 mod trash;
 
-pub use add_account::AddAccount;
+pub use add_account::{AddAccount, AddedAccount};
 pub use browse_drive::{BrowseDrive, BrowseEntry};
 pub use change_selection::{ChangeSelection, DeselectReport, LocalCopies};
 pub use get_account_status::GetAccountStatus;

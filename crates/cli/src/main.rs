@@ -137,15 +137,29 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             );
             open_in_browser(pending.url());
             println!("{}", i18n.tr("cli-account-add-waiting"));
-            let info = add.finish(pending).await.map_err(app_error)?;
+            let added = add.finish(pending).await.map_err(app_error)?;
+            let email = added.info.account.email.to_string();
             println!(
                 "{}",
-                i18n.tr_args(
-                    "account-added",
-                    [("email", info.account.email.to_string().into())]
-                )
+                i18n.tr_args("account-added", [("email", email.clone().into())])
             );
-            println!("{}", i18n.quota(&info.quota));
+            println!("{}", i18n.quota(&added.info.quota));
+            if added.mode == SyncMode::Stream {
+                println!(
+                    "\n{}",
+                    i18n.tr_args(
+                        "cli-account-add-stream",
+                        [
+                            ("path", added.folder.display().to_string().into()),
+                            ("email", email.into()),
+                        ]
+                    )
+                );
+                // The background process mounts it on its next round.
+                if let Some(client) = Client::connect().await {
+                    let _ = client.sync_now().await;
+                }
+            }
         }
         Command::Account(AccountCommand::Status { email }) => {
             let services = Services::new(i18n).await?;
