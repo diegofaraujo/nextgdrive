@@ -580,6 +580,156 @@ async fn deleting_a_file_while_it_uploads_leaves_nothing_in_drive() {
     assert_eq!(w.staging.count(), 0);
 }
 
+#[tokio::test]
+async fn deleting_a_file_before_its_upload_reads_it_is_not_a_failure() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let file = w.fs().create(docs, "gone.txt").await.unwrap();
+    w.fs().write(file.attr.id, 0, b"short-lived").unwrap();
+    w.drive.slow_sessions.store(true, Ordering::Relaxed);
+
+    // Deleted while Drive opens the upload session: the content is gone too.
+    let fs = w.fs();
+    let (results, deleted) = tokio::join!(fs.upload_pending(), fs.unlink(docs, "gone.txt"));
+    deleted.unwrap();
+
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    assert!(w.drive.find("docs", "gone.txt").is_none());
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn an_edit_is_uploaded_once_when_closing_and_retrying_overlap() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"saved").unwrap();
+    w.drive.slow_sessions.store(true, Ordering::Relaxed);
+
+    // Closing uploads; the periodic check comes while that upload runs.
+    let fs = w.fs();
+    let (flushed, results) = tokio::join!(fs.flush(a), async {
+        tokio::task::yield_now().await;
+        fs.upload_pending().await
+    });
+    flushed.unwrap();
+
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 1);
+    assert_eq!(w.drive.content("a").as_deref(), Some("saved"));
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn a_new_file_renamed_while_it_uploads_keeps_its_new_name() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    // As file managers do: "New file", then the user types its name.
+    let file = w.fs().create(docs, "Untitled").await.unwrap();
+    w.fs().write(file.attr.id, 0, b"notes").unwrap();
+
+    let fs = w.fs();
+    let (results, renamed) = tokio::join!(
+        fs.upload_pending(),
+        fs.rename(docs, "Untitled", docs, "notes.txt")
+    );
+    renamed.unwrap();
+
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    assert!(w.drive.find("docs", "Untitled").is_none());
+    let uploaded = w.drive.find("docs", "notes.txt").unwrap();
+    assert_eq!(
+        w.drive.content(uploaded.id.as_str()).as_deref(),
+        Some("notes")
+    );
+    assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 1);
+    assert_eq!(w.staging.count(), 0);
+    assert_eq!(w.read_all(w.node("notes.txt").await).await, "notes");
+}
+
+#[tokio::test]
+async fn writes_made_while_a_new_file_uploads_stay_shown_and_follow_it() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let file = w.fs().create(docs, "log.txt").await.unwrap();
+    w.fs().write(file.attr.id, 0, b"one").unwrap();
+
+    let fs = w.fs();
+    let (results, written) = tokio::join!(fs.upload_pending(), async {
+        fs.write(file.attr.id, 3, b" two")
+    });
+    written.unwrap();
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+
+    // Listed again, Drive has only what the first upload sent.
+    w.state.table().invalidate(docs);
+    let node = w.node("log.txt").await;
+    assert_eq!(w.read_all(node).await, "one two");
+    w.fs().upload_pending().await;
+    let uploaded = w.drive.find("docs", "log.txt").unwrap();
+    assert_eq!(
+        w.drive.content(uploaded.id.as_str()).as_deref(),
+        Some("one two")
+    );
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn saving_over_a_file_while_the_new_content_uploads_updates_that_file() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let temp = w.fs().create(docs, "draft").await.unwrap();
+    w.fs().write(temp.attr.id, 0, b"new version").unwrap();
+
+    // Its upload as a new file starts, then it is renamed over a.txt.
+    let fs = w.fs();
+    let (results, renamed) =
+        tokio::join!(fs.upload_pending(), fs.rename(docs, "draft", docs, "a.txt"));
+    renamed.unwrap();
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    let results = w.fs().upload_pending().await;
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("new version"));
+    assert!(
+        w.drive.find("docs", "draft").is_none(),
+        "stray copy in Drive"
+    );
+    assert!(w.drive.find("docs", "a (conflict).txt").is_none());
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn saving_over_a_file_whose_edit_uploads_keeps_the_last_save() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"first").unwrap();
+
+    // The first save uploads on close, and Drive is slow to answer it; a
+    // second one (written aside, then renamed over it, as gedit does) comes
+    // meanwhile.
+    w.drive.next_upload_lag.store(3, Ordering::Relaxed);
+    let fs = w.fs();
+    let (flushed, saved) = tokio::join!(fs.flush(a), async {
+        let temp = fs.create(docs, "draft").await?;
+        fs.write(temp.attr.id, 0, b"second")?;
+        fs.rename(docs, "draft", docs, "a.txt").await
+    });
+    flushed.unwrap();
+    saved.unwrap();
+    let results = w.fs().upload_pending().await;
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("second"));
+    assert!(
+        w.drive.find("docs", "a (conflict).txt").is_none(),
+        "its own upload taken for someone else's change"
+    );
+    assert_eq!(w.staging.count(), 0);
+}
+
 // --- Desktop trash -------------------------------------------------------------
 
 /// What file managers do to "move to trash" on a mount other than home.

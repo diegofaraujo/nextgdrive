@@ -6,6 +6,11 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving a file in a streamed Drive could show "Could not upload … yet" with "No such file or directory", although the file was saved: it was being uploaded twice at once, when closed and by the periodic check. A file now uploads once at a time.
+- Renaming a new file in a streamed Drive while it was still uploading left it in Drive under its first name; saving over a file while either one was uploading could leave a stray copy, a needless conflict copy, or the older content.
+
 ## [0.1.3] - 2026-10-29
 
 ### Changed

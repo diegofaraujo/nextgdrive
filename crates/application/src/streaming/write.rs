@@ -8,6 +8,9 @@
 //! - Deleting trashes (or, for others' items, removes from My Drive).
 //! - Editors' temporary files are never uploaded; renaming one over a file
 //!   uploads its content as a new version of that file.
+//! - A file uploads once at a time, and so does each Drive file. What
+//!   happens to it meanwhile (deleting, renaming, saving over it) is applied
+//!   when that upload ends.
 
 use std::time::{Instant, SystemTime};
 
@@ -15,12 +18,13 @@ use nextgdrive_domain::local_name::{conflict_copy_name, drive_name, is_ignored};
 use nextgdrive_domain::{DriveItem, DriveItemId, ItemKind};
 
 use super::{
-    Content, Entry, Node, NodeId, Staging, StreamError, StreamingDrive, content_of, version_of,
+    Content, Entry, Node, NodeId, Staging, StreamError, StreamState, StreamingDrive, content_of,
+    version_of,
 };
 use crate::AppError;
 use crate::ports::{
-    Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, FileReader, PortError,
-    SettingsRepository, StagedFile, StagedTarget, StagingArea, UploadTarget,
+    AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, FileReader,
+    PortError, SettingsRepository, StagedFile, StagedTarget, StagingArea, UploadTarget,
 };
 
 /// What uploading a staged file did.
@@ -43,6 +47,32 @@ impl<G: StagingArea> FileReader for StagedReader<'_, G> {
         buf[..data.len()].copy_from_slice(&data);
         self.offset += data.len() as u64;
         Ok(data.len())
+    }
+}
+
+/// A staged file's content as sent to Drive, not recorded yet.
+struct Sent {
+    token: AccessToken,
+    item: DriveItem,
+    /// Parent and name of the file the upload created, if it created one.
+    created: Option<(DriveItemId, String)>,
+    /// The original file, when the upload became a conflict copy of it.
+    current: Option<DriveItem>,
+    len: u64,
+}
+
+/// Marks a staged file as uploading until dropped (see `claim_upload`).
+struct UploadClaim<'a> {
+    state: &'a StreamState,
+    key: String,
+}
+
+impl Drop for UploadClaim<'_> {
+    fn drop(&mut self) {
+        // Not `table()`: a lock poisoned by a panic must not panic again here.
+        if let Ok(mut table) = self.state.table.lock() {
+            table.uploading.remove(&self.key);
+        }
     }
 }
 
@@ -538,24 +568,113 @@ where
     }
 
     async fn try_upload(&self, key: &str) -> Result<UploadOutcome, AppError> {
-        let Some((file, generation)) = self
-            .state
-            .table()
-            .staged
-            .get(key)
-            .filter(|s| s.dirty())
-            .map(|s| (s.file.clone(), s.generation))
-        else {
+        let Some((file, generation, _claim)) = self.claim_upload(key) else {
             return Ok(UploadOutcome::default());
         };
         if is_ignored(&file.name) {
             return Ok(UploadOutcome::default());
         }
-        let token = self.tokens.access_token(self.account).await?;
+        let Sent {
+            token,
+            item,
+            created,
+            current,
+            len,
+        } = match self.send(key, &file).await {
+            Ok(sent) => sent,
+            // Deleted or saved over meanwhile, and its content with it (which
+            // is likely why this failed): nothing is left to upload.
+            Err(_) if self.staged_file(key).is_none() => return Ok(UploadOutcome::default()),
+            Err(e) => return Err(e),
+        };
+        // What happened to the staged file while it uploaded.
+        let Some(now) = self.staged_file(key) else {
+            // Deleted: what was just created must not stay. (For an edit of
+            // an existing file, deleting already trashed it.)
+            if created.is_some() {
+                self.drive
+                    .trash(&token, &item.id)
+                    .await
+                    .map_err(AppError::Drive)?;
+            } else if let StagedTarget::Existing { id, base_version } = &file.target {
+                // Or saved over by a file whose edit began from the same
+                // version: it now continues from this upload.
+                self.rebase(id, base_version, &item)?;
+            }
+            return Ok(UploadOutcome::default());
+        };
+        let item = match (&file.target, &now.target) {
+            // Saved over an existing file (see `rename`): the content goes
+            // there as its next version, uploaded next; the file just
+            // created must not stay.
+            (StagedTarget::New { .. }, StagedTarget::Existing { .. }) => {
+                self.drive
+                    .trash(&token, &item.id)
+                    .await
+                    .map_err(AppError::Drive)?;
+                return Ok(UploadOutcome::default());
+            }
+            // Renamed or moved: the file just created follows.
+            (StagedTarget::New { parent }, StagedTarget::New { parent: to })
+                if parent != to || file.name != now.name =>
+            {
+                match self
+                    .drive
+                    .move_item(&token, &item.id, parent, to, &now.name)
+                    .await
+                {
+                    Ok(moved) => moved,
+                    Err(e) => {
+                        // Its content is in Drive under the old name: record
+                        // it, so it is not uploaded twice.
+                        self.finish_upload(key, generation, &item, None, len)?;
+                        return Err(AppError::Drive(e));
+                    }
+                }
+            }
+            _ => item,
+        };
+        let outcome = UploadOutcome {
+            conflict_copy: current.as_ref().and(created.map(|(_, name)| name)),
+        };
+        self.finish_upload(key, generation, &item, current.as_ref(), len)?;
+        Ok(outcome)
+    }
+
+    /// Takes a staged file with changes not in Drive for uploading, unless
+    /// it is uploading already or another upload updates the same Drive file:
+    /// two uploads at once would race, and the older content could land last.
+    /// A file passed over stays pending, for `upload_pending` to pick up.
+    fn claim_upload(&self, key: &str) -> Option<(StagedFile, u64, UploadClaim<'_>)> {
+        let mut table = self.state.table();
+        let staging = table.staged.get(key).filter(|s| s.dirty())?;
+        let (file, generation) = (staging.file.clone(), staging.generation);
+        let drive_id = match &file.target {
+            StagedTarget::Existing { id, .. } => Some(id.clone()),
+            StagedTarget::New { .. } => None,
+        };
+        let busy = table.uploading.contains_key(key)
+            || (drive_id.is_some() && table.uploading.values().any(|other| *other == drive_id));
+        if busy {
+            return None;
+        }
+        table.uploading.insert(key.to_owned(), drive_id);
+        let claim = UploadClaim {
+            state: self.state,
+            key: key.to_owned(),
+        };
+        Some((file, generation, claim))
+    }
+
+    /// Sends a staged file's content to Drive: as a new file, a new version
+    /// of the file it edits, or a conflict copy if that file changed in Drive
+    /// since editing began.
+    async fn send(&self, key: &str, file: &StagedFile) -> Result<Sent, AppError> {
         let len = self.staging.len(key).map_err(AppError::Storage)?;
+        let token = self.tokens.access_token(self.account).await?;
         // (parent and name of a new file, or the file to update), and what
         // the original file is now if this became a conflict copy.
-        let (new_file, existing, current) = match &file.target {
+        let (created, existing, current) = match &file.target {
             StagedTarget::Existing { id, base_version } => {
                 let current = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
                 if version_of(&current) == *base_version {
@@ -572,7 +691,7 @@ where
             }
             StagedTarget::New { parent } => (Some((parent.clone(), file.name.clone())), None, None),
         };
-        let target = match (&new_file, &existing) {
+        let target = match (&created, &existing) {
             (Some((parent, name)), _) => UploadTarget::New { parent, name },
             (None, Some(id)) => UploadTarget::Existing(id),
             (None, None) => unreachable!("one of them is set"),
@@ -587,23 +706,42 @@ where
             .upload(&token, target, len, file.modified, &mut reader)
             .await
             .map_err(AppError::Drive)?;
-        // Deleted while uploading: what was just created must not stay.
-        // (For an edit of an existing file, deleting already trashed it.)
-        let deleted = !self.state.table().staged.contains_key(key);
-        if deleted {
-            if new_file.is_some() {
-                self.drive
-                    .trash(&token, &item.id)
-                    .await
-                    .map_err(AppError::Drive)?;
+        Ok(Sent {
+            token,
+            item,
+            created,
+            current,
+            len,
+        })
+    }
+
+    /// After an upload of an edit of `id` begun from version `replaced`, a
+    /// staged file saved over it (see `rename`) began from that version too.
+    /// It now continues from the uploaded one, so this upload is not taken
+    /// for a change made in Drive by someone else.
+    fn rebase(
+        &self,
+        id: &DriveItemId,
+        replaced: &str,
+        uploaded: &DriveItem,
+    ) -> Result<(), AppError> {
+        let file = {
+            let mut table = self.state.table();
+            let Some(key) = table.staged_by_drive.get(id).cloned() else {
+                return Ok(());
+            };
+            let Some(staging) = table.staged.get_mut(&key) else {
+                return Ok(());
+            };
+            match &mut staging.file.target {
+                StagedTarget::Existing { base_version, .. } if base_version == replaced => {
+                    *base_version = version_of(uploaded);
+                }
+                _ => return Ok(()),
             }
-            return Ok(UploadOutcome::default());
-        }
-        let outcome = UploadOutcome {
-            conflict_copy: current.as_ref().and(new_file.map(|(_, name)| name)),
+            staging.file.clone()
         };
-        self.finish_upload(key, generation, &item, current.as_ref(), len)?;
-        Ok(outcome)
+        self.staging.update(&file).map_err(AppError::Storage)
     }
 
     /// Records an upload. `current` is the original file when the upload
@@ -627,11 +765,21 @@ where
             // Written to during the upload: keep it staged, as an edit of what
             // was just uploaded.
             staging.uploaded = generation;
-            staging.file.target = StagedTarget::Existing {
-                id: item.id.clone(),
-                base_version: version_of(item),
-            };
+            let previous = std::mem::replace(
+                &mut staging.file.target,
+                StagedTarget::Existing {
+                    id: item.id.clone(),
+                    base_version: version_of(item),
+                },
+            );
             let file = staging.file.clone();
+            // Listing the folder must show this staged content, not Drive's.
+            if let StagedTarget::Existing { id, .. } = previous {
+                table.staged_by_drive.remove(&id);
+            }
+            table
+                .staged_by_drive
+                .insert(item.id.clone(), key.to_owned());
             drop(table);
             return self.staging.update(&file).map_err(AppError::Storage);
         }
@@ -734,6 +882,11 @@ where
             staging.file.modified = SystemTime::now();
         }
         Ok(())
+    }
+
+    fn staged_file(&self, key: &str) -> Option<StagedFile> {
+        let table = self.state.table();
+        table.staged.get(key).map(|s| s.file.clone())
     }
 
     fn staged_target(&self, key: &str) -> Option<StagedTarget> {
