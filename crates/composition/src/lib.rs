@@ -144,8 +144,16 @@ impl Services {
         KeyringCredentialStore,
         GoogleDrive,
         TomlAccountRepository,
+        TomlSettingsRepository,
+        Filesystem,
     > {
-        AddAccount::new(&self.tokens, &self.drive, &self.local.accounts)
+        AddAccount::new(
+            &self.tokens,
+            &self.drive,
+            &self.local.accounts,
+            &self.local.settings,
+            &self.local.fs,
+        )
     }
 
     pub fn account_status(

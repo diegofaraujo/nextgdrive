@@ -6,6 +6,10 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Changed
+
+- New accounts start in Stream mode: the whole Drive appears in the account folder right away. Mirror mode is one switch away (account page, or `nextgdrive config mode <email> mirror`). An account whose folder already has files from an earlier link stays in Mirror mode, so nothing there is hidden.
+
 ### Fixed
 
 - Saving a file in a streamed Drive could show "Could not upload … yet" with "No such file or directory", although the file was saved: it was being uploaded twice at once, when closed and by the periodic check. A file now uploads once at a time.
