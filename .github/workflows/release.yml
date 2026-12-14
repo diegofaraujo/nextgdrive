@@ -314,7 +314,7 @@ jobs:
           |---|---|
           | Ubuntu 24.04+, Debian 13+, Pop!_OS | `.deb`: `sudo apt install ./nextgdrive_*.deb` |
           | Fedora, openSUSE | `.rpm`: `sudo dnf install ./nextgdrive-*.rpm` |
-          | Any distribution | Flatpak, updated with `flatpak update`: `flatpak install --user https://diegofaraujo.github.io/nextgdrive/io.github.diegofaraujo.NextGDrive.flatpakref` (or the `.flatpak` file below) |
+          | Any distribution | Flatpak, updated with `flatpak update`: `flatpak install --user https://nextgdrive.seedora.com.br/io.github.diegofaraujo.NextGDrive.flatpakref` (or the `.flatpak` file below) |
           | Any distribution | `.AppImage`: make it executable and run it |
           | Manual | `.tar.gz`: copy `bin/` and `share/` into `~/.local/` |
 

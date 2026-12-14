@@ -69,6 +69,10 @@ jobs:
           fi
           export GNUPGHOME="$(mktemp -d)"
           printf '%s\n' "${FLATPAK_GPG_PRIVATE_KEY}" | gpg --batch --quiet --import
+          # The repository URL is kept in every installed remote. The site's
+          # custom domain (nextgdrive.seedora.com.br) is a CNAME and GitHub
+          # redirects github.io to it, which Flatpak follows; github.io keeps
+          # working even if that domain ever changes.
           packaging/flatpak-repo.sh bundles public \
             "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
             "${FLATPAK_GPG_KEY_ID}" "${GNUPGHOME}"
