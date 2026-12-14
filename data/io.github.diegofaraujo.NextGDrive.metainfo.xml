@@ -84,6 +84,15 @@
   </branding>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.0" date="2026-12-14">
+      <description>
+        <p>First stable release.</p>
+        <ul>
+          <li>New accounts show their whole Drive at once (stream mode); mirroring chosen folders is one switch away</li>
+          <li>Saving, renaming and replacing files in a streamed Drive while they upload keeps exactly the latest version, without stray copies or false upload errors</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-10-29">
       <description>
         <ul>

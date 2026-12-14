@@ -8,7 +8,7 @@ Please **do not open a public issue**. Report it privately through [GitHub's sec
 
 ## Supported versions
 
-The project is in early development: fixes go to the latest release and `main`.
+Fixes go to the latest release and `main`: update to the latest release to get them.
 
 ## Scope
 

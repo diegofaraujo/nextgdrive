@@ -15,7 +15,7 @@
   <img src="docs/screenshots/account.png" alt="An account in Next GDrive: storage, sync mode and status" width="480">
 </p>
 
-> **Status:** early development, not yet ready for important data. Test it on a non-critical account first.
+> **Status:** stable since 1.0. As with any sync tool, keep backups of data you cannot afford to lose. Bug reports and ideas are welcome in [issues](https://github.com/diegofaraujo/nextgdrive/issues) and [discussions](https://github.com/diegofaraujo/nextgdrive/discussions).
 
 ## Features
 
