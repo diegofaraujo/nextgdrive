@@ -1,10 +1,14 @@
 # Changelog
 
-All notable changes are listed here, newest first. The project follows [Semantic Versioning](https://semver.org/); while it is below 1.0, minor versions may change behavior.
+All notable changes are listed here, newest first. The project follows [Semantic Versioning](https://semver.org/): since 1.0, changes that break existing setups or scripts that use the command line come only in a new major version.
 
 Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metainfo.xml` (shown by software centers), with the same version.
 
 ## [Unreleased]
+
+## [1.0.0] - 2026-12-14
+
+First stable release: Next GDrive is no longer in early development and is ready for everyday use.
 
 ### Changed
 
@@ -56,7 +60,8 @@ First release.
 - Tray app with notifications and start at login; command-line interface with the same features.
 - English, Portuguese (Brazil) and Spanish.
 
-[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.3...v1.0.0
 [0.1.3]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.0...v0.1.1
