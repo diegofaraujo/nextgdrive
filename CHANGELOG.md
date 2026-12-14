@@ -6,6 +6,10 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Changed
+
+- New logo and app icon: a penguin in a sync cloud, shown in the app menu, the dock, the About dialog, software centers and the website.
+
 ## [1.0.0] - 2026-12-14
 
 First stable release: Next GDrive is no longer in early development and is ready for everyday use.
