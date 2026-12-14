@@ -6,6 +6,8 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-14
+
 ### Changed
 
 - New logo and app icon: a penguin in a sync cloud, shown in the app menu, the dock, the About dialog, software centers and the website.
@@ -64,7 +66,8 @@ First release.
 - Tray app with notifications and start at login; command-line interface with the same features.
 - English, Portuguese (Brazil) and Spanish.
 
-[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.3...v1.0.0
 [0.1.3]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.1...v0.1.2
