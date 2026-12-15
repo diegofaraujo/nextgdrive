@@ -27,7 +27,9 @@ pub struct Changes {
 pub enum ItemChange {
     /// Created or changed: how it is now.
     Changed(DriveItem),
-    /// Trashed, deleted, or no longer accessible.
+    /// Trashed, deleted, or no longer accessible. What was in a trashed
+    /// folder is `Changed` instead (unchanged, under that folder), so a
+    /// restored folder comes back with its content.
     Removed(DriveItemId),
 }
 
