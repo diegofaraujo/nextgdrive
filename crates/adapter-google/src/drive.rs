@@ -297,11 +297,14 @@ struct Change {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ChangedFile {
     #[serde(flatten)]
     file: File,
     #[serde(default)]
     trashed: bool,
+    /// Trashed itself, not along with a folder it is in.
+    explicitly_trashed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -441,7 +444,7 @@ impl DriveService for GoogleDrive {
     ) -> Result<ChangedItems, PortError> {
         let fields = format!(
             "nextPageToken,newStartPageToken,\
-             changes(changeType,fileId,removed,file({FILE_FIELDS},trashed))"
+             changes(changeType,fileId,removed,file({FILE_FIELDS},trashed,explicitlyTrashed))"
         );
         let mut page = cursor.to_owned();
         let mut all = ChangedItems {
@@ -775,8 +778,13 @@ fn changes_to_items(changes: Vec<Change>) -> Result<(Vec<ItemChange>, bool), Por
             continue;
         }
         let Some(id) = change.file_id else { continue };
+        // Trashing a folder reports everything in it as trashed too. Those
+        // stay, under the folder that left: restoring the folder brings them
+        // back at once, rather than an empty folder until they are reported
+        // again.
+        let in_trashed_folder = |f: &ChangedFile| f.explicitly_trashed == Some(false);
         items.push(match change.file {
-            Some(file) if !change.removed && !file.trashed => {
+            Some(file) if !change.removed && (!file.trashed || in_trashed_folder(&file)) => {
                 ItemChange::Changed(file_to_item(file.file)?)
             }
             _ => ItemChange::Removed(DriveItemId::new(id)),
@@ -884,6 +892,11 @@ mod tests {
                 {"changeType":"file","fileId":"2","removed":false,
                  "file":{"id":"2","name":"b","mimeType":"text/plain","trashed":true}},
                 {"changeType":"file","fileId":"3","removed":true},
+                {"changeType":"file","fileId":"4","removed":false,
+                 "file":{"id":"4","name":"c","mimeType":"text/plain","trashed":true,"explicitlyTrashed":true}},
+                {"changeType":"file","fileId":"5","removed":false,
+                 "file":{"id":"5","name":"in-folder.txt","mimeType":"text/plain","parents":["2"],
+                         "trashed":true,"explicitlyTrashed":false}},
                 {"changeType":"drive","driveId":"d"}]"#,
         )
         .unwrap();
@@ -893,12 +906,16 @@ mod tests {
         assert!(drives_changed);
         assert!(matches!(&items[0], ItemChange::Changed(i) if i.name == "a.txt"));
         assert_eq!(
-            items[1..],
+            items[1..4],
             [
                 ItemChange::Removed(DriveItemId::new("2")),
-                ItemChange::Removed(DriveItemId::new("3"))
+                ItemChange::Removed(DriveItemId::new("3")),
+                ItemChange::Removed(DriveItemId::new("4"))
             ]
         );
+        // Trashed along with its folder: kept, for when the folder is restored.
+        assert!(matches!(&items[4], ItemChange::Changed(i) if i.name == "in-folder.txt"));
+        assert_eq!(items.len(), 5);
     }
 
     fn item(json: &str) -> DriveItem {

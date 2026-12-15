@@ -6,6 +6,10 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Fixed
+
+- A folder restored from the trash in a streamed account showed up empty for up to a minute, until Drive reported its files as restored. Its files now come back with it at once.
+
 ## [1.0.1] - 2026-12-14
 
 ### Changed
