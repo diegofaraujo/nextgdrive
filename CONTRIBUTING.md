@@ -2,6 +2,8 @@
 
 Thanks for helping! Questions and ideas are welcome in [Discussions](https://github.com/diegofaraujo/nextgdrive/discussions); bugs and concrete feature requests go in [Issues](https://github.com/diegofaraujo/nextgdrive/issues/new/choose).
 
+Everyone taking part in the project (issues, discussions, pull requests, reviews) is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report unacceptable behavior to complaint@seedora.com.br.
+
 ## Workflow
 
 `main` is protected: every change reaches it through a pull request whose checks pass.

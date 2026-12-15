@@ -114,7 +114,7 @@ The project follows Clean Architecture with a Hexagonal (Ports & Adapters) desig
 
 ## Contributing
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and guidelines. Questions and ideas go to [Discussions](https://github.com/diegofaraujo/nextgdrive/discussions); to report a security problem, see [SECURITY.md](SECURITY.md).
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and guidelines. Questions and ideas go to [Discussions](https://github.com/diegofaraujo/nextgdrive/discussions); to report a security problem, see [SECURITY.md](SECURITY.md). Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
