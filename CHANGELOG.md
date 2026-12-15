@@ -6,6 +6,8 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-14
+
 ### Fixed
 
 - A folder restored from the trash in a streamed account showed up empty for up to a minute, until Drive reported its files as restored. Its files now come back with it at once.
@@ -70,7 +72,8 @@ First release.
 - Tray app with notifications and start at login; command-line interface with the same features.
 - English, Portuguese (Brazil) and Spanish.
 
-[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.3...v1.0.0
 [0.1.3]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.2...v0.1.3

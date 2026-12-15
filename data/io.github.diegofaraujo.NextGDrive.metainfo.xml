@@ -84,6 +84,13 @@
   </branding>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.2" date="2026-12-14">
+      <description>
+        <ul>
+          <li>A folder restored from the trash in a streamed account shows its files right away</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.1" date="2026-12-14">
       <description>
         <ul>
