@@ -6,9 +6,14 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Changed
+
+- Mirror mode: local copies keep their names when a file or folder with the same name joins or leaves their Drive folder. A newcomer takes the next free number (`report (3).txt`) instead of the files already there being renumbered, so a path never starts meaning another file.
+
 ### Fixed
 
-- Mirror mode: when files in a synced folder changed places in Drive (two files swapping names, or a file with the same name as others joining the folder, which renumbers the local copies), the sync could put one file's content in another's place, upload it to the wrong file in Drive and lose a local edit that had not been uploaded yet. Files and folders now move out of each other's way first and arrive in one sync, a file that cannot move is left untouched until the next sync, and a download never replaces a file other than its own. Reported in #47.
+- Mirror mode: a folder with the same name as a selected folder, or as a folder above it, appearing in Drive (or a shared drive with the same name as the selected folder's) stopped syncing, as if the selected folder's disk were unmounted.
+- Mirror mode: when files in a synced folder changed places in Drive (two files swapping names, for example, or same-name files being renumbered locally), the sync could put one file's content in another's place, upload it to the wrong file in Drive and lose a local edit that had not been uploaded yet. Files and folders now move out of each other's way first and arrive in one sync, a file that cannot move is left untouched until the next sync, and a download never replaces a file other than its own. Reported in #47.
 
 ## [1.0.2] - 2026-12-14
 

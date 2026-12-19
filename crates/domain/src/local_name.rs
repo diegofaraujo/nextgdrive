@@ -98,25 +98,54 @@ pub fn local_name(name: &str, kind: &ItemKind) -> String {
 }
 
 /// Assigns unique local names to the items of one folder. Clashing names get a
-/// numeric suffix (`report (2).pdf`). Deterministic: the same input always
-/// yields the same names, so items do not swap names between syncs.
+/// numeric suffix (`report (2).pdf`), in id order. Deterministic: the same
+/// input always yields the same names, so items do not swap names between
+/// syncs.
 pub fn assign_names<'a>(
     items: impl IntoIterator<Item = (&'a DriveItemId, String)>,
+) -> BTreeMap<DriveItemId, String> {
+    assign_names_keeping(items, |_| None)
+}
+
+/// Like [`assign_names`], but an item keeps the name it already has locally
+/// (`previous`) while that name still stands for its Drive name (the name
+/// itself or a numbered variant of it) and no other item keeps it. Siblings
+/// that join or leave then never rename the local copies already there:
+/// newcomers get the names left free.
+pub fn assign_names_keeping<'a>(
+    items: impl IntoIterator<Item = (&'a DriveItemId, String)>,
+    previous: impl Fn(&DriveItemId) -> Option<String>,
 ) -> BTreeMap<DriveItemId, String> {
     let mut by_name: BTreeMap<String, Vec<&DriveItemId>> = BTreeMap::new();
     for (id, name) in items {
         by_name.entry(name).or_default().push(id);
     }
-    let mut taken: HashSet<String> = by_name.keys().cloned().collect();
     let mut assigned = BTreeMap::new();
-    for (name, mut ids) in by_name {
+    let mut kept: HashSet<String> = HashSet::new();
+    for (name, ids) in &mut by_name {
         ids.sort();
-        let mut ids = ids.into_iter();
-        if let Some(first) = ids.next() {
-            assigned.insert(first.clone(), name.clone());
+        for id in ids.iter() {
+            if let Some(old) = previous(id)
+                && is_variant(&old, name)
+                && kept.insert(old.clone())
+            {
+                assigned.insert((*id).clone(), old);
+            }
         }
+    }
+    // Plain names stay reserved for their own items, unless one is kept.
+    let mut taken: HashSet<String> = kept.iter().chain(by_name.keys()).cloned().collect();
+    for (name, ids) in by_name {
+        let mut plain_free = !kept.contains(&name);
         let mut n = 2;
         for id in ids {
+            if assigned.contains_key(id) {
+                continue;
+            }
+            if std::mem::take(&mut plain_free) {
+                assigned.insert(id.clone(), name.clone());
+                continue;
+            }
             let candidate = loop {
                 let candidate = with_suffix(&name, n);
                 n += 1;
@@ -128,6 +157,17 @@ pub fn assign_names<'a>(
         }
     }
     assigned
+}
+
+/// Whether `candidate` is `name` or a numbered variant of it (`name (3)`).
+fn is_variant(candidate: &str, name: &str) -> bool {
+    candidate == name
+        || candidate.match_indices(" (").any(|(at, _)| {
+            let rest = &candidate[at + 2..];
+            rest.find(')')
+                .and_then(|end| rest[..end].parse::<u32>().ok())
+                .is_some_and(|n| n >= 2 && with_suffix(name, n) == candidate)
+        })
 }
 
 /// `report.pdf` → `report (2).pdf`; names without extension get the suffix at the end.
@@ -259,6 +299,82 @@ mod tests {
         assert_eq!(names[&ids[0]], "report (3).pdf");
         assert_eq!(names[&ids[2]], "report (2).pdf");
         assert_eq!(names[&ids[3]], "notes");
+    }
+
+    #[test]
+    fn existing_names_are_kept_and_newcomers_take_free_ones() {
+        let ids: Vec<_> = ["a", "b", "c"].map(DriveItemId::new).into();
+        let items = || ids.iter().map(|id| (id, "report.pdf".to_owned()));
+        let previous = |id: &DriveItemId| match id.to_string().as_str() {
+            "b" => Some("report.pdf".to_owned()),
+            "c" => Some("report (2).pdf".to_owned()),
+            _ => None,
+        };
+        // "a" sorts first but joined last: it takes the first free name.
+        let names = assign_names_keeping(items(), previous);
+        assert_eq!(names[&ids[0]], "report (3).pdf");
+        assert_eq!(names[&ids[1]], "report.pdf");
+        assert_eq!(names[&ids[2]], "report (2).pdf");
+
+        // "b" left: "c" keeps its number, and the plain name waits for a newcomer.
+        let names = assign_names_keeping([(&ids[2], "report.pdf".to_owned())], previous);
+        assert_eq!(names[&ids[2]], "report (2).pdf");
+        let names = assign_names_keeping(
+            [
+                (&ids[0], "report.pdf".to_owned()),
+                (&ids[2], "report.pdf".to_owned()),
+            ],
+            previous,
+        );
+        assert_eq!(names[&ids[0]], "report.pdf");
+        assert_eq!(names[&ids[2]], "report (2).pdf");
+    }
+
+    #[test]
+    fn only_names_that_still_fit_are_kept() {
+        let ids: Vec<_> = ["a", "b", "c"].map(DriveItemId::new).into();
+        let previous = |id: &DriveItemId| match id.to_string().as_str() {
+            // Renamed in Drive since: the old name no longer fits.
+            "a" => Some("notes.pdf".to_owned()),
+            // Both claim the same name: the first in id order keeps it.
+            "b" | "c" => Some("report (4).pdf".to_owned()),
+            _ => None,
+        };
+        let names =
+            assign_names_keeping(ids.iter().map(|id| (id, "report.pdf".to_owned())), previous);
+        assert_eq!(names[&ids[0]], "report.pdf");
+        assert_eq!(names[&ids[1]], "report (4).pdf");
+        assert_eq!(names[&ids[2]], "report (2).pdf");
+    }
+
+    #[test]
+    fn a_kept_name_wins_over_another_items_plain_name() {
+        // "b" was "report (2).pdf" before a file literally named so appeared.
+        let ids: Vec<_> = ["a", "b"].map(DriveItemId::new).into();
+        let names = assign_names_keeping(
+            [
+                (&ids[0], "report (2).pdf".to_owned()),
+                (&ids[1], "report.pdf".to_owned()),
+            ],
+            |id| (id == &ids[1]).then(|| "report (2).pdf".to_owned()),
+        );
+        assert_eq!(names[&ids[1]], "report (2).pdf");
+        assert_eq!(names[&ids[0]], "report (2) (2).pdf");
+    }
+
+    #[test]
+    fn variants_are_recognized_exactly() {
+        assert!(is_variant("a (2).txt", "a.txt"));
+        assert!(is_variant("a (12).txt", "a.txt"));
+        assert!(is_variant("a.txt", "a.txt"));
+        assert!(is_variant("x (2) (3)", "x (2)"));
+        assert!(!is_variant("a (1).txt", "a.txt"));
+        assert!(!is_variant("a (+2).txt", "a.txt"));
+        assert!(!is_variant("a (2).md", "a.txt"));
+        assert!(!is_variant("b (2).txt", "a.txt"));
+        let long = format!("{}.pdf", "x".repeat(260));
+        let local = local_name(&long, &file());
+        assert!(is_variant(&with_suffix(&local, 7), &local));
     }
 
     #[test]
