@@ -727,29 +727,30 @@ fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
-async fn a_same_name_file_joining_arrives_in_one_sync() {
+async fn a_same_name_file_joining_takes_a_free_name() {
     let w = same_names();
     w.sync().await;
     w.drive.move_to("r1", "docs");
 
     let report = w.sync().await;
 
+    // The copies already here keep their names, though r1 sorts first.
     assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
     assert_eq!(
         reports(&w),
         pairs(&[
-            ("Docs/report (2).txt", "bravo"),
-            ("Docs/report (3).txt", "charlie"),
-            ("Docs/report.txt", "alpha"),
+            ("Docs/report (2).txt", "charlie"),
+            ("Docs/report (3).txt", "alpha"),
+            ("Docs/report.txt", "bravo"),
         ])
     );
-    assert_eq!((report.downloaded, report.moved), (1, 2));
+    assert_eq!((report.downloaded, report.moved), (1, 0));
     let again = w.sync().await;
     assert_eq!((again.downloaded, again.moved, again.uploaded), (0, 0, 0));
 }
 
 #[tokio::test]
-async fn renumbered_files_keep_changes_made_on_either_side() {
+async fn same_name_files_keep_changes_made_on_either_side_while_one_joins() {
     // The case where one file's download used to land on another's copy.
     let w = same_names();
     w.sync().await;
@@ -765,11 +766,67 @@ async fn renumbered_files_keep_changes_made_on_either_side() {
     assert_eq!(
         reports(&w),
         pairs(&[
-            ("Docs/report (2).txt", "bravo v2"),
-            ("Docs/report (3).txt", "charlie edited"),
-            ("Docs/report.txt", "alpha"),
+            ("Docs/report (2).txt", "charlie edited"),
+            ("Docs/report (3).txt", "alpha"),
+            ("Docs/report.txt", "bravo v2"),
         ])
     );
+}
+
+#[tokio::test]
+async fn same_name_files_keep_their_names_when_one_leaves() {
+    let w = same_names();
+    w.drive.move_to("r1", "docs");
+    w.sync().await;
+    assert_eq!(w.file("Docs/report.txt").as_deref(), Some("alpha"));
+    w.drive.remove("r1");
+
+    let report = w.sync().await;
+
+    // No renumbering: a path never starts meaning another file.
+    assert_eq!(report.moved, 0);
+    assert_eq!(
+        reports(&w),
+        pairs(&[
+            ("Docs/report (2).txt", "bravo"),
+            ("Docs/report (3).txt", "charlie"),
+        ])
+    );
+    // The plain name waits for the next newcomer.
+    let mut w = w;
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone())).with_content(
+        "docs",
+        "r4",
+        "report.txt",
+        "delta",
+    );
+    w.sync().await;
+    assert_eq!(w.file("Docs/report.txt").as_deref(), Some("delta"));
+}
+
+#[tokio::test]
+async fn a_file_takes_the_name_another_leaves_in_the_same_sync() {
+    // In Drive: a.txt → b.txt, b.txt → c.txt, and a new a.txt.
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_content("docs", "b", "b.txt", "bravo");
+    w.sync().await;
+    w.drive.rename("b", "c.txt");
+    w.drive.rename("a", "b.txt");
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone())).with_content(
+        "docs",
+        "n",
+        "a.txt",
+        "new alpha",
+    );
+
+    let report = w.sync().await;
+
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("new alpha"));
+    assert_eq!(w.file("Docs/b.txt").as_deref(), Some("alpha"));
+    assert_eq!(w.file("Docs/c.txt").as_deref(), Some("bravo"));
+    assert_eq!((report.downloaded, report.moved), (1, 2));
 }
 
 #[tokio::test]
@@ -885,7 +942,7 @@ fn same_name_folders() -> World {
 }
 
 #[tokio::test]
-async fn a_same_name_folder_joining_arrives_in_one_sync() {
+async fn a_same_name_folder_joining_takes_a_free_name() {
     let w = same_name_folders();
     w.sync().await;
     w.drive.move_to("sua", "docs");
@@ -897,9 +954,9 @@ async fn a_same_name_folder_joining_arrives_in_one_sync() {
         w.files(),
         [
             "Docs/Budget.html",
-            "Docs/Sub/c0.txt",
-            "Docs/Sub (2)/b.txt",
-            "Docs/Sub (3)/c2.txt",
+            "Docs/Sub/b.txt",
+            "Docs/Sub (2)/c2.txt",
+            "Docs/Sub (3)/c0.txt",
             "Docs/a.txt"
         ]
     );
@@ -934,4 +991,103 @@ async fn folders_that_trade_names_in_drive_trade_them_locally() {
     let again = w.sync().await;
     assert!(again.conflicts.is_empty(), "{:?}", again.conflicts);
     assert_eq!((again.downloaded, again.moved, again.uploaded), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_folder_takes_the_name_another_leaves_in_the_same_sync() {
+    // In Drive: Sub → Tub while Tub → Uub.
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_folder("docs", "tub", "Tub")
+        .with_content("tub", "t", "t.txt", "tango");
+    w.sync().await;
+    w.drive.rename("tub", "Uub");
+    w.drive.rename("sub", "Tub");
+
+    let report = w.sync().await;
+
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(
+        w.files(),
+        [
+            "Docs/Budget.html",
+            "Docs/Tub/b.txt",
+            "Docs/Uub/t.txt",
+            "Docs/a.txt"
+        ]
+    );
+    assert_eq!((report.downloaded, report.moved), (0, 2));
+}
+
+#[tokio::test]
+async fn a_same_name_folder_next_to_a_selected_one_changes_no_path() {
+    // It sorts first, so it would have taken the plain name: the selected
+    // folder would have looked gone (as if its disk were unmounted).
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_folder("other", "doca", "Docs")
+        .with_content("doca", "n", "n.txt", "november");
+    w.sync().await;
+    w.drive.move_to("doca", "root");
+
+    let report = w.sync().await;
+    assert_eq!((report.downloaded, report.moved), (0, 0));
+
+    // Selected too, it takes a free name.
+    w.settings
+        .update(|s| s.select(&w.account.id, DriveItemId::new("doca")));
+    w.sync().await;
+    assert_eq!(w.file("Docs (2)/n.txt").as_deref(), Some("november"));
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("alpha"));
+}
+
+#[tokio::test]
+async fn a_same_name_folder_above_a_selected_one_changes_no_path() {
+    let mut w = world();
+    w.settings.update(|s| {
+        s.deselect(&w.account.id, &DriveItemId::new("docs"));
+        s.select(&w.account.id, DriveItemId::new("sub"));
+    });
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_folder("other", "doca", "Docs")
+        .with_content("doca", "n", "n.txt", "november");
+    w.sync().await;
+    w.drive.move_to("doca", "root");
+    w.settings
+        .update(|s| s.select(&w.account.id, DriveItemId::new("doca")));
+
+    w.sync().await;
+
+    assert_eq!(w.files(), ["Docs/Sub/b.txt", "Docs (2)/n.txt"]);
+}
+
+#[tokio::test]
+async fn a_same_name_shared_drive_changes_no_path() {
+    let shared = |path: &str| format!("/home/ana/GoogleDrive/ana@x.com/Shared drives/{path}");
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_folder("none", "sd2", "Team")
+        .with_folder("none", "sd3", "Team")
+        .with_folder("sd3", "proj", "Proj")
+        .with_content("proj", "p", "p.txt", "papa");
+    w.drive.add_shared_drive("sd2", "Team");
+    w.drive.add_shared_drive("sd3", "Team");
+    w.settings
+        .update(|s| s.select(&w.account.id, DriveItemId::new("proj")));
+    w.sync().await;
+    assert_eq!(
+        w.fs.read(&shared("Team (2)/Proj/p.txt")).as_deref(),
+        Some("papa")
+    );
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_folder("none", "sd1", "Team");
+    w.drive.add_shared_drive("sd1", "Team");
+
+    let report = w.sync().await;
+
+    assert_eq!((report.downloaded, report.moved), (0, 0));
+    assert_eq!(
+        w.fs.read(&shared("Team (2)/Proj/p.txt")).as_deref(),
+        Some("papa")
+    );
 }

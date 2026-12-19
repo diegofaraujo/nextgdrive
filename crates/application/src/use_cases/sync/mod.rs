@@ -177,9 +177,6 @@ where
         let dir = settings.account_dir(account);
         let mut report = SyncReport::default();
 
-        let token = self.tokens.access_token(account).await?;
-        let (remote, roots) =
-            remote::list(self.drive, &token, account, &settings, &mut report).await?;
         let state: HashMap<DriveItemId, SyncedItem> = self
             .state
             .items(&account.id)
@@ -187,6 +184,9 @@ where
             .into_iter()
             .map(|item| (item.id.clone(), item))
             .collect();
+        let token = self.tokens.access_token(account).await?;
+        let (remote, roots) =
+            remote::list(self.drive, &token, account, &settings, &state, &mut report).await?;
         let local = local::scan(self.fs, &dir, &roots)?;
 
         // A selected folder that was synced before and is now gone entirely is
