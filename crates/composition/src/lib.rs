@@ -307,7 +307,9 @@ impl Services {
 /// Label for conflict copies, with the local date and time:
 /// `report (conflicted copy 2026-10-23 14-30).pdf`.
 pub fn conflict_label(i18n: &Localizer) -> String {
-    let now = jiff::Zoned::now().strftime("%Y-%m-%d %H-%M").to_string();
+    let now = jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H-%M")
+        .to_string();
     i18n.tr_args("conflict-copy-label", [("date", now.into())])
 }
 
