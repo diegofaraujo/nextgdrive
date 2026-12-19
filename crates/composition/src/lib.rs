@@ -280,6 +280,7 @@ impl Services {
         GoogleDrive,
         nextgdrive_adapter_cache::DiskBlockCache,
         TomlSettingsRepository,
+        Arc<SqliteDriveIndex>,
     > {
         let block_size = nextgdrive_application::streaming::StreamConfig::default().block_size;
         nextgdrive_application::use_cases::Offline::new(
@@ -287,6 +288,7 @@ impl Services {
             &self.drive,
             cache,
             &self.local.settings,
+            &self.local.index,
             block_size,
         )
     }

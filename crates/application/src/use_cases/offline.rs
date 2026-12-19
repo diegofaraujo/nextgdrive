@@ -4,14 +4,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path};
 
-use nextgdrive_domain::local_name::{assign_names, local_name};
+use nextgdrive_domain::local_name::{assign_names_keeping, local_name};
 use nextgdrive_domain::{Account, DriveItem, DriveItemId, DriveKind, ItemKind};
 
 use crate::ports::{
-    AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, PortError,
-    SettingsRepository,
+    AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveIndex, DriveService,
+    PortError, SettingsRepository,
 };
-use crate::streaming::version_of;
+use crate::streaming::{SHARED_DRIVES_NAMES, version_of};
 use crate::{AppError, TokenProvider};
 
 /// Blocks fetched per request when downloading for offline use.
@@ -47,28 +47,32 @@ impl OfflineItem {
     }
 }
 
-pub struct Offline<'a, A, C, D, K, S> {
+pub struct Offline<'a, A, C, D, K, S, I> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
     cache: &'a K,
     settings: &'a S,
+    /// Where mounts record the names they keep for same-name siblings.
+    index: &'a I,
     /// Must be the streaming block size, so both use the same cached blocks.
     block_size: u64,
 }
 
-impl<'a, A, C, D, K, S> Offline<'a, A, C, D, K, S>
+impl<'a, A, C, D, K, S, I> Offline<'a, A, C, D, K, S, I>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
     K: BlockCache,
     S: SettingsRepository,
+    I: DriveIndex,
 {
     pub fn new(
         tokens: &'a TokenProvider<A, C>,
         drive: &'a D,
         cache: &'a K,
         settings: &'a S,
+        index: &'a I,
         block_size: u64,
     ) -> Self {
         Self {
@@ -76,6 +80,7 @@ where
             drive,
             cache,
             settings,
+            index,
             block_size,
         }
     }
@@ -84,7 +89,7 @@ where
     /// `My Drive/Docs/report.pdf`) available offline.
     pub async fn add(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
         let token = self.tokens.access_token(account).await?;
-        let item = self.resolve(&token, path).await?;
+        let item = self.resolve(&token, account, path).await?;
         let mut settings = self.settings.load().map_err(AppError::Storage)?;
         settings
             .offline
@@ -98,7 +103,7 @@ where
     /// Unmarks the item at `path` (relative to the account folder).
     pub async fn remove_path(&self, account: &Account, path: &Path) -> Result<DriveItem, AppError> {
         let token = self.tokens.access_token(account).await?;
-        let item = self.resolve(&token, path).await?;
+        let item = self.resolve(&token, account, path).await?;
         self.remove(account, &item.id)?;
         Ok(item)
     }
@@ -286,8 +291,13 @@ where
     }
 
     /// The Drive item at a path relative to the account folder, following the
-    /// same naming as the streamed tree.
-    async fn resolve(&self, token: &AccessToken, path: &Path) -> Result<DriveItem, AppError> {
+    /// same naming as the streamed tree, with the names its mount recorded.
+    async fn resolve(
+        &self,
+        token: &AccessToken,
+        account: &Account,
+        path: &Path,
+    ) -> Result<DriveItem, AppError> {
         let not_found = || {
             AppError::Drive(PortError::new(format!(
                 "not in this Google Drive: {}",
@@ -317,7 +327,13 @@ where
                     DriveKind::MyDrive => None,
                 })
                 .collect();
-            let names = assign_names(shared.iter().map(|(id, n)| (id, n.clone())));
+            let recorded = self
+                .index
+                .local_names(&account.id, &DriveItemId::new(SHARED_DRIVES_NAMES))
+                .map_err(AppError::Storage)?;
+            let names = assign_names_keeping(shared.iter().map(|(id, n)| (id, n.clone())), |id| {
+                recorded.get(id).cloned()
+            });
             names.into_iter().find(|(_, n)| n == name).map(|(id, _)| id)
         } else {
             None
@@ -342,7 +358,14 @@ where
                     )
                 })
                 .collect();
-            let names = assign_names(shown.iter().map(|i| (&i.id, local_name(&i.name, &i.kind))));
+            let recorded = self
+                .index
+                .local_names(&account.id, &current.id)
+                .map_err(AppError::Storage)?;
+            let names = assign_names_keeping(
+                shown.iter().map(|i| (&i.id, local_name(&i.name, &i.kind))),
+                |id| recorded.get(id).cloned(),
+            );
             let id = names
                 .into_iter()
                 .find(|(_, n)| n == name)
@@ -363,7 +386,8 @@ mod tests {
 
     use super::*;
     use crate::use_cases::fakes::{
-        FakeAuth, FakeDrive, InMemoryBlocks, InMemoryCredentials, InMemorySettings, account,
+        FakeAuth, FakeDrive, InMemoryBlocks, InMemoryCredentials, InMemoryIndex, InMemorySettings,
+        account,
     };
 
     struct World {
@@ -372,6 +396,7 @@ mod tests {
         drive: FakeDrive,
         cache: InMemoryBlocks,
         settings: InMemorySettings,
+        index: InMemoryIndex,
     }
 
     fn world() -> World {
@@ -390,15 +415,30 @@ mod tests {
             ana,
             cache: InMemoryBlocks::default(),
             settings: InMemorySettings::default(),
+            index: InMemoryIndex::default(),
         }
     }
 
     impl World {
         fn offline(
             &self,
-        ) -> Offline<'_, FakeAuth, InMemoryCredentials, FakeDrive, InMemoryBlocks, InMemorySettings>
-        {
-            Offline::new(&self.tokens, &self.drive, &self.cache, &self.settings, 8)
+        ) -> Offline<
+            '_,
+            FakeAuth,
+            InMemoryCredentials,
+            FakeDrive,
+            InMemoryBlocks,
+            InMemorySettings,
+            InMemoryIndex,
+        > {
+            Offline::new(
+                &self.tokens,
+                &self.drive,
+                &self.cache,
+                &self.settings,
+                &self.index,
+                8,
+            )
         }
     }
 

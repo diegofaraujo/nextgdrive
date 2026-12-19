@@ -1278,6 +1278,8 @@ struct IndexedAccount {
     status: Option<IndexStatus>,
     drives: Vec<Drive>,
     items: BTreeMap<DriveItemId, DriveItem>,
+    /// Kept across rebuilds, as the real index does.
+    local_names: HashMap<DriveItemId, HashMap<DriveItemId, String>>,
 }
 
 impl InMemoryIndex {
@@ -1311,7 +1313,12 @@ impl DriveIndex for InMemoryIndex {
         cursor: &str,
         built: SystemTime,
     ) -> Result<(), PortError> {
-        self.accounts()?.insert(
+        let mut accounts = self.accounts()?;
+        let local_names = accounts
+            .remove(account)
+            .map(|a| a.local_names)
+            .unwrap_or_default();
+        accounts.insert(
             account.clone(),
             IndexedAccount {
                 status: Some(IndexStatus {
@@ -1320,6 +1327,7 @@ impl DriveIndex for InMemoryIndex {
                 }),
                 drives: drives.to_vec(),
                 items: items.iter().map(|i| (i.id.clone(), i.clone())).collect(),
+                local_names,
             },
         );
         Ok(())
@@ -1386,6 +1394,34 @@ impl DriveIndex for InMemoryIndex {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+    ) -> Result<HashMap<DriveItemId, String>, PortError> {
+        Ok(self
+            .accounts()?
+            .get(account)
+            .and_then(|a| a.local_names.get(folder).cloned())
+            .unwrap_or_default())
+    }
+
+    fn set_local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+        names: &HashMap<DriveItemId, String>,
+    ) -> Result<(), PortError> {
+        let mut accounts = self.accounts()?;
+        let recorded = &mut accounts.entry(account.clone()).or_default().local_names;
+        if names.is_empty() {
+            recorded.remove(folder);
+        } else {
+            recorded.insert(folder.clone(), names.clone());
+        }
+        Ok(())
     }
 
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {

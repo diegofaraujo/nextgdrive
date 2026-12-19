@@ -4,6 +4,14 @@
 //! This is the logic behind the virtual filesystem; the FUSE adapter only
 //! translates kernel requests into these calls. Writes (see `write.rs`) go
 //! to a staging area first and are uploaded when the file is closed.
+//!
+//! Same-name siblings are numbered (`report (2).txt`), and each keeps the
+//! name it is shown under while that name still fits (`assign_names_keeping`),
+//! so siblings joining or leaving never give a path to another file: a
+//! program saving by path would otherwise write into that other file. The
+//! names numbering alone would not tell are recorded in the index
+//! (`DriveService::set_local_names`), so they stay after a restart and
+//! `Offline` resolves paths the same way.
 
 mod index;
 mod trash_dir;
@@ -16,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use nextgdrive_domain::local_name::{assign_names, google_doc_shortcut, local_name};
+use nextgdrive_domain::local_name::{assign_names_keeping, google_doc_shortcut, local_name};
 use nextgdrive_domain::{Account, DriveItem, DriveItemId, DriveKind, ItemKind};
 
 use crate::ports::{
@@ -33,6 +41,10 @@ pub type NodeId = u64;
 
 /// The account folder itself.
 pub const ROOT: NodeId = 1;
+
+/// Where the local names of shared drives are recorded in the index, in place
+/// of a folder id (never a Drive id: those have no colon).
+pub(crate) const SHARED_DRIVES_NAMES: &str = ":shared-drives";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
@@ -178,6 +190,9 @@ struct Table {
     /// (parent, what the child is) → node, so a node keeps its id when its
     /// folder is listed again, even if it was renamed.
     by_key: HashMap<(NodeId, String), NodeId>,
+    /// The name each node was last shown under, which it keeps while it
+    /// still fits (also once its folder's listing is forgotten).
+    shown: HashMap<NodeId, String>,
     listings: HashMap<NodeId, Listing>,
     /// Folders to list in the background (see `refresh_next`): stale ones
     /// shown first, then those listed ahead of being opened.
@@ -425,10 +440,14 @@ where
             match shown {
                 Some(children) => children,
                 None => {
-                    let children = self.fetch_children(dir).await?;
-                    let mut table = self.state.table();
-                    self.store_listing(&mut table, dir, children);
-                    table.shown_listing(dir, ttl).unwrap_or_default()
+                    let fetched = self.fetch_children(dir).await?;
+                    let (children, record) = {
+                        let mut table = self.state.table();
+                        let record = self.store_listing(&mut table, dir, fetched);
+                        (table.shown_listing(dir, ttl).unwrap_or_default(), record)
+                    };
+                    self.record_names(record);
+                    children
                 }
             }
         };
@@ -672,17 +691,21 @@ where
             (dir, table.epoch)
         };
         let fetched = self.fetch_children(dir).await;
-        let mut table = self.state.table();
-        match fetched {
-            Ok(children) if table.epoch == epoch => self.store_listing(&mut table, dir, children),
-            // Something changed here meanwhile; the next request lists it again.
-            Ok(_) => {}
-            Err(_) => {
-                if let Some(listing) = table.listings.get_mut(&dir) {
-                    listing.at = Instant::now();
+        let record = {
+            let mut table = self.state.table();
+            match fetched {
+                Ok(fetched) if table.epoch == epoch => self.store_listing(&mut table, dir, fetched),
+                // Something changed here meanwhile; the next request lists it again.
+                Ok(_) => None,
+                Err(_) => {
+                    if let Some(listing) = table.listings.get_mut(&dir) {
+                        listing.at = Instant::now();
+                    }
+                    None
                 }
             }
-        }
+        };
+        self.record_names(record);
         true
     }
 
@@ -691,8 +714,8 @@ where
         !self.state.table().refresh.is_empty()
     }
 
-    /// A folder's children in Drive: (key, display name, content, modified).
-    async fn fetch_children(&self, dir: NodeId) -> Result<Vec<Child>, StreamError> {
+    /// A folder's children in Drive, not numbered yet.
+    async fn fetch_children(&self, dir: NodeId) -> Result<Fetched, StreamError> {
         let content = self
             .state
             .table()
@@ -734,19 +757,20 @@ where
                         DriveKind::MyDrive => None,
                     })
                     .collect();
-                let names = assign_names(
-                    shared
-                        .iter()
-                        .map(|(id, name)| (id, local_name(name, &ItemKind::Folder))),
-                );
-                for (id, _) in shared {
+                for (id, name) in shared {
                     children.push((
                         id.to_string(),
-                        names[&id].clone(),
+                        local_name(&name, &ItemKind::Folder),
                         Content::Folder(id),
                         self.state.mounted_at,
                     ));
                 }
+                let names_at = DriveItemId::new(SHARED_DRIVES_NAMES);
+                return Ok(Fetched {
+                    children,
+                    recorded: self.drive.local_names(&names_at),
+                    names_at: Some(names_at),
+                });
             }
             Content::Folder(folder) => {
                 let items = match self.drive.known_children(&folder) {
@@ -763,21 +787,36 @@ where
                     .into_iter()
                     .filter(|i| content_of(i).is_some())
                     .collect();
-                let names =
-                    assign_names(shown.iter().map(|i| (&i.id, local_name(&i.name, &i.kind))));
                 for item in shown {
                     let content = content_of(&item).expect("filtered above");
                     children.push((
                         item.id.to_string(),
-                        names[&item.id].clone(),
+                        local_name(&item.name, &item.kind),
                         content,
                         item.modified,
                     ));
                 }
+                return Ok(Fetched {
+                    children,
+                    recorded: self.drive.local_names(&folder),
+                    names_at: Some(folder),
+                });
             }
             _ => return Err(StreamError::NotDir),
         }
-        Ok(children)
+        // The account folder: its two entries are never numbered.
+        Ok(Fetched {
+            children,
+            names_at: None,
+            recorded: HashMap::new(),
+        })
+    }
+
+    /// Records the names `store_listing` says are not recorded yet.
+    fn record_names(&self, record: Option<(DriveItemId, HashMap<DriveItemId, String>)>) {
+        if let Some((folder, names)) = record {
+            self.drive.set_local_names(&folder, &names);
+        }
     }
 
     /// Known ones (from the index) need no token: they are shown offline
@@ -790,15 +829,50 @@ where
         Ok(self.drive.drives(&token).await.map_err(AppError::Drive)?)
     }
 
-    /// Records `dir`'s children, keeping the nodes of those listed before.
-    fn store_listing(&self, table: &mut Table, dir: NodeId, children: Vec<Child>) {
+    /// Records `dir`'s children, keeping the nodes of those listed before
+    /// and the names they were shown under. Returns the names to record in
+    /// the index, when they differ from those recorded there.
+    fn store_listing(
+        &self,
+        table: &mut Table,
+        dir: NodeId,
+        fetched: Fetched,
+    ) -> Option<(DriveItemId, HashMap<DriveItemId, String>)> {
+        let Fetched {
+            children,
+            names_at,
+            recorded,
+        } = fetched;
         let folder_id = match table.content(dir) {
             Some(Content::Folder(folder)) => Some(folder),
             _ => None,
         };
+        let mut record = None;
+        let mut names: Vec<String> = children.iter().map(|c| c.1.clone()).collect();
+        if let Some(names_at) = names_at {
+            let items: Vec<(DriveItemId, String)> = children
+                .iter()
+                .map(|(key, name, ..)| (DriveItemId::new(key.as_str()), name.clone()))
+                .collect();
+            let assigned =
+                assign_names_keeping(items.iter().map(|(id, n)| (id, n.clone())), |id| {
+                    table
+                        .by_key
+                        .get(&(dir, id.to_string()))
+                        .and_then(|node| table.shown.get(node))
+                        .or_else(|| recorded.get(id))
+                        .cloned()
+                });
+            names = items.iter().map(|(id, _)| assigned[id].clone()).collect();
+            let wanted = names_to_record(&items, &assigned);
+            if wanted != recorded {
+                record = Some((names_at, wanted));
+            }
+        }
         let mut listing = Vec::with_capacity(children.len());
-        for (key, name, mut content, modified) in children {
+        for ((key, _, mut content, modified), name) in children.into_iter().zip(names) {
             let id = table.node_for(dir, key);
+            table.shown.insert(id, name.clone());
             // A file being edited shows its staged content, not Drive's.
             if let Content::File { id: drive_id, .. } = &content
                 && let Some(staged) = table.staged_by_drive.get(drive_id)
@@ -838,11 +912,37 @@ where
                 expanded: false,
             },
         );
+        record
     }
 }
 
-/// A folder's child as Drive lists it: (key, display name, content, modified).
+/// A folder's child as Drive lists it: (key, name, content, modified). For
+/// Drive items the key is their id and the name their local name, before
+/// same-name siblings are numbered.
 type Child = (String, String, Content, SystemTime);
+
+/// A folder's children, and where the names kept for them are recorded.
+struct Fetched {
+    children: Vec<Child>,
+    /// `None` for the account folder, whose entries are never numbered.
+    names_at: Option<DriveItemId>,
+    /// The names recorded there.
+    recorded: HashMap<DriveItemId, String>,
+}
+
+/// The names to record for a folder: those shown numbered. Any other item
+/// shows its local name as is, which is what it gets again from the recorded
+/// ones (the others of its name are all recorded, with numbered names).
+fn names_to_record(
+    items: &[(DriveItemId, String)],
+    assigned: &std::collections::BTreeMap<DriveItemId, String>,
+) -> HashMap<DriveItemId, String> {
+    items
+        .iter()
+        .filter(|(id, name)| assigned[id] != *name)
+        .map(|(id, _)| (id.clone(), assigned[id].clone()))
+        .collect()
+}
 
 /// Drive's version of a file's content: its MD5, or else its modification time.
 pub(crate) fn version_of(item: &DriveItem) -> String {

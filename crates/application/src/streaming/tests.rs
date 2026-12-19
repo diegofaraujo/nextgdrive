@@ -922,6 +922,11 @@ struct IndexWorld {
 
 impl IndexWorld {
     fn new() -> Self {
+        Self::with(|drive| drive)
+    }
+
+    /// With more in Drive than `world` has.
+    fn with(more: impl FnOnce(FakeDrive) -> FakeDrive) -> Self {
         let World {
             account,
             tokens,
@@ -931,7 +936,7 @@ impl IndexWorld {
             staging,
             state,
         } = world(Duration::from_secs(60));
-        let drive = IndexedDrive::new(drive, InMemoryIndex::default(), account.id.clone());
+        let drive = IndexedDrive::new(more(drive), InMemoryIndex::default(), account.id.clone());
         Self {
             account,
             tokens,
@@ -1140,5 +1145,207 @@ async fn new_shared_drives_show_as_soon_as_the_feed_reports_them() {
         w.names(&["Shared drives"])
             .await
             .contains(&"Team".to_string())
+    );
+}
+
+// --- Same-name siblings --------------------------------------------------------
+
+/// `world`, plus a file named like `a.txt` in another folder, with an id
+/// that sorts before it: moved next to it, it would be numbered first.
+fn same_names() -> World {
+    let mut w = world(Duration::ZERO);
+    let drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()));
+    w.drive = drive
+        .with_folder("root", "other", "Other")
+        .with_content("other", "0a", "a.txt", "theirs")
+        .with_folder("other", "0docs", "Docs");
+    w
+}
+
+impl World {
+    /// Lists `dir` again, as after its listing expired.
+    async fn relist(&self, dir: NodeId) {
+        self.fs().list(dir).await.unwrap();
+        self.refresh().await;
+    }
+}
+
+#[tokio::test]
+async fn a_same_name_file_joining_never_takes_the_path_of_a_shown_one() {
+    let w = same_names();
+    let docs = w.docs().await;
+    let mine = w.node("a.txt").await;
+
+    w.drive.move_to("0a", "docs");
+    w.relist(docs).await;
+
+    assert_eq!(w.node("a.txt").await, mine);
+    assert_eq!(w.read_all(w.node("a (2).txt").await).await, "theirs");
+    // Programs that save by path still write into the file they opened:
+    // by opening the path again...
+    let again = w.node("a.txt").await;
+    w.fs().open_write(again, true).await.unwrap();
+    w.fs().write(again, 0, b"reopened").unwrap();
+    w.fs().flush(again).await.unwrap();
+    assert_eq!(w.drive.content("a").as_deref(), Some("reopened"));
+    // ...or through a temporary file renamed over it.
+    let temp = w.fs().create(docs, ".goutputstream-X").await.unwrap();
+    w.fs().write(temp.attr.id, 0, b"renamed over").unwrap();
+    w.fs().flush(temp.attr.id).await.unwrap();
+    w.fs()
+        .rename(docs, ".goutputstream-X", docs, "a.txt")
+        .await
+        .unwrap();
+    assert_eq!(w.drive.content("a").as_deref(), Some("renamed over"));
+    assert_eq!(w.drive.content("0a").as_deref(), Some("theirs"));
+}
+
+#[tokio::test]
+async fn same_name_files_keep_their_names_when_one_leaves() {
+    let w = same_names();
+    let docs = w.docs().await;
+    let mine = w.node("a.txt").await;
+    w.drive.move_to("0a", "docs");
+    w.relist(docs).await;
+    let theirs = w.node("a (2).txt").await;
+    assert_ne!(theirs, mine);
+
+    w.drive.remove("a");
+    w.relist(docs).await;
+
+    assert_eq!(
+        names(&w.fs().list(docs).await.unwrap()),
+        ["a (2).txt", "Budget.html"]
+    );
+    assert_eq!(w.node("a (2).txt").await, theirs);
+}
+
+#[tokio::test]
+async fn a_same_name_folder_joining_never_takes_the_path_of_a_shown_one() {
+    let w = same_names();
+    let my_drive = w.path(&["My Drive"]).await.attr.id;
+    let docs = w.docs().await;
+
+    w.drive.move_to("0docs", "root");
+    w.relist(my_drive).await;
+
+    assert_eq!(w.docs().await, docs);
+    assert_eq!(
+        w.path(&["My Drive", "Docs (2)"]).await.attr.kind,
+        NodeKind::Dir
+    );
+}
+
+#[tokio::test]
+async fn a_same_name_shared_drive_never_takes_the_path_of_a_shown_one() {
+    let w = same_names();
+    w.drive.add_shared_drive("team", "Team");
+    let shared = w.path(&["Shared drives"]).await.attr.id;
+    let team = w.path(&["Shared drives", "Team"]).await.attr.id;
+
+    w.drive.add_shared_drive("0team", "Team");
+    w.relist(shared).await;
+
+    assert_eq!(w.path(&["Shared drives", "Team"]).await.attr.id, team);
+    assert_ne!(w.path(&["Shared drives", "Team (2)"]).await.attr.id, team);
+}
+
+impl IndexWorld {
+    /// What the file at `My Drive/Docs/<name>` reads.
+    async fn content(&self, name: &str) -> String {
+        let fs = self.fs();
+        let my_drive = fs.lookup(ROOT, "My Drive").await.unwrap().unwrap().attr.id;
+        let docs = fs.lookup(my_drive, "Docs").await.unwrap().unwrap().attr.id;
+        let file = fs.lookup(docs, name).await.unwrap().unwrap().attr.id;
+        String::from_utf8(fs.read(file, 0, 100).await.unwrap()).unwrap()
+    }
+
+    /// The id of the item `Offline` makes available offline for `path`.
+    async fn offline_add(&self, path: &str) -> String {
+        crate::use_cases::Offline::new(
+            &self.tokens,
+            self.fake(),
+            &self.cache,
+            &self.settings,
+            self.index(),
+            8,
+        )
+        .add(&self.account, std::path::Path::new(path))
+        .await
+        .unwrap()
+        .id
+        .to_string()
+    }
+}
+
+#[tokio::test]
+async fn kept_names_stay_after_a_restart_and_offline_uses_them_too() {
+    let mut w = IndexWorld::with(|drive| {
+        drive
+            .with_folder("root", "other", "Other")
+            .with_content("other", "0a", "a.txt", "theirs")
+    });
+    w.update().await.unwrap();
+    assert_eq!(
+        w.names(&["My Drive", "Docs"]).await,
+        ["a.txt", "Budget.html"]
+    );
+    let restart = |w: &mut IndexWorld| w.state = world(Duration::from_secs(60)).state;
+    let (content, offline) = (IndexWorld::content, IndexWorld::offline_add);
+
+    w.fake().move_to("0a", "docs");
+    w.update().await.unwrap();
+    assert_eq!(content(&w, "a.txt").await, "0123456789abcdefghij");
+    assert_eq!(content(&w, "a (2).txt").await, "theirs");
+    restart(&mut w);
+    assert_eq!(content(&w, "a.txt").await, "0123456789abcdefghij");
+    assert_eq!(content(&w, "a (2).txt").await, "theirs");
+    assert_eq!(offline(&w, "My Drive/Docs/a.txt").await, "a");
+    assert_eq!(offline(&w, "My Drive/Docs/a (2).txt").await, "0a");
+
+    w.fake().remove("a");
+    w.update().await.unwrap();
+    assert_eq!(
+        w.names(&["My Drive", "Docs"]).await,
+        ["a (2).txt", "Budget.html"]
+    );
+    restart(&mut w);
+    assert_eq!(
+        w.names(&["My Drive", "Docs"]).await,
+        ["a (2).txt", "Budget.html"]
+    );
+    assert_eq!(offline(&w, "My Drive/Docs/a (2).txt").await, "0a");
+}
+
+#[tokio::test]
+async fn names_kept_by_background_listings_are_recorded_too() {
+    let mut w = IndexWorld::with(|drive| {
+        drive
+            .with_folder("root", "other", "Other")
+            .with_content("other", "0a", "a.txt", "theirs")
+    });
+    w.state = world(Duration::ZERO).state;
+    w.update().await.unwrap();
+    assert_eq!(
+        w.names(&["My Drive", "Docs"]).await,
+        ["a.txt", "Budget.html"]
+    );
+
+    // Changes reach the index, and the expired listing is refreshed.
+    w.fake().move_to("0a", "docs");
+    UpdateIndex::new(&w.tokens, w.fake(), w.index())
+        .execute(&w.account)
+        .await
+        .unwrap();
+    w.names(&["My Drive", "Docs"]).await;
+    while w.fs().refresh_next().await {}
+
+    let recorded = w
+        .index()
+        .local_names(&w.account.id, &DriveItemId::new("docs"))
+        .unwrap();
+    assert_eq!(
+        recorded,
+        HashMap::from([(DriveItemId::new("0a"), "a (2).txt".to_owned())])
     );
 }
