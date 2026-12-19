@@ -693,3 +693,245 @@ async fn a_file_replaced_in_drive_by_another_of_the_same_name_arrives_in_one_syn
     assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
     assert!(report.conflict_copies.is_empty());
 }
+
+// --- Items that change places ----------------------------------------------
+
+/// `Docs` holds two files named `report.txt`; a third waits in `Other`. Their
+/// ids sort r1 < r2 < r3, so r1 takes the plain name when it joins.
+fn same_names() -> World {
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_content("other", "r1", "report.txt", "alpha")
+        .with_content("docs", "r2", "report.txt", "bravo")
+        .with_content("docs", "r3", "report.txt", "charlie");
+    w
+}
+
+/// Everything in `Docs` whose name starts with `report`, with its content.
+fn reports(w: &World) -> Vec<(String, String)> {
+    w.files()
+        .into_iter()
+        .filter(|f| f.starts_with("Docs/report"))
+        .map(|f| {
+            let content = w.file(&f).unwrap();
+            (f, content)
+        })
+        .collect()
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(f, c)| (f.to_string(), c.to_string()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_same_name_file_joining_arrives_in_one_sync() {
+    let w = same_names();
+    w.sync().await;
+    w.drive.move_to("r1", "docs");
+
+    let report = w.sync().await;
+
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(
+        reports(&w),
+        pairs(&[
+            ("Docs/report (2).txt", "bravo"),
+            ("Docs/report (3).txt", "charlie"),
+            ("Docs/report.txt", "alpha"),
+        ])
+    );
+    assert_eq!((report.downloaded, report.moved), (1, 2));
+    let again = w.sync().await;
+    assert_eq!((again.downloaded, again.moved, again.uploaded), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn renumbered_files_keep_changes_made_on_either_side() {
+    // The case where one file's download used to land on another's copy.
+    let w = same_names();
+    w.sync().await;
+    w.drive.set_content("r2", "bravo v2");
+    w.edit("Docs/report (2).txt", "charlie edited");
+    w.drive.move_to("r1", "docs");
+
+    w.sync().await;
+
+    assert_eq!(w.drive.content("r2").as_deref(), Some("bravo v2"));
+    assert_eq!(w.drive.content("r3").as_deref(), Some("charlie edited"));
+    assert!(w.drive.trashed().is_empty());
+    assert_eq!(
+        reports(&w),
+        pairs(&[
+            ("Docs/report (2).txt", "bravo v2"),
+            ("Docs/report (3).txt", "charlie edited"),
+            ("Docs/report.txt", "alpha"),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn files_that_trade_names_in_drive_trade_them_locally() {
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_content("docs", "z", "z.txt", "zulu");
+    w.sync().await;
+    w.edit("Docs/a.txt", "alpha edited");
+    w.drive.rename("a", "z.txt");
+    w.drive.rename("z", "a.txt");
+
+    let report = w.sync().await;
+
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("zulu"));
+    assert_eq!(w.file("Docs/z.txt").as_deref(), Some("alpha edited"));
+    assert_eq!(w.drive.content("a").as_deref(), Some("alpha edited"));
+    assert_eq!(w.drive.content("z").as_deref(), Some("zulu"));
+    assert_eq!(report.moved, 2);
+    assert!(!w.files().iter().any(|f| f.contains("nextgdrive-move")));
+    let again = w.sync().await;
+    assert_eq!((again.downloaded, again.moved, again.uploaded), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn three_files_rotating_names_follow_in_one_sync() {
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_content("docs", "y", "y.txt", "yankee")
+        .with_content("docs", "z", "z.txt", "zulu");
+    w.sync().await;
+    w.drive.rename("a", "y.txt");
+    w.drive.rename("y", "z.txt");
+    w.drive.rename("z", "a.txt");
+
+    w.sync().await;
+
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("zulu"));
+    assert_eq!(w.file("Docs/y.txt").as_deref(), Some("alpha"));
+    assert_eq!(w.file("Docs/z.txt").as_deref(), Some("yankee"));
+    let again = w.sync().await;
+    assert_eq!((again.downloaded, again.moved, again.uploaded), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_move_is_left_alone() {
+    // The user made a file where Drive now wants `a`: the move fails, and
+    // neither the new version of `a` nor anything else may land on it.
+    let w = world();
+    w.sync().await;
+    w.edit("Docs/mine.txt", "mine");
+    w.drive.rename("a", "mine.txt");
+    w.drive.set_content("a", "alpha v2");
+
+    let report = w.try_sync(Deletions::Ask).await.unwrap();
+
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert_eq!(w.file("Docs/mine.txt").as_deref(), Some("mine"));
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("alpha"));
+    assert_eq!(w.drive.content("a").as_deref(), Some("alpha v2"));
+}
+
+#[tokio::test]
+async fn an_edit_whose_file_cannot_move_is_not_uploaded_from_elsewhere() {
+    let w = world();
+    w.sync().await;
+    w.edit("Docs/mine.txt", "mine");
+    w.edit("Docs/a.txt", "alpha edited");
+    w.drive.rename("a", "mine.txt");
+
+    w.try_sync(Deletions::Ask).await.unwrap();
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("alpha"));
+    assert_eq!(w.file("Docs/mine.txt").as_deref(), Some("mine"));
+    assert_eq!(w.file("Docs/a.txt").as_deref(), Some("alpha edited"));
+}
+
+#[tokio::test]
+async fn a_renamed_google_doc_never_overwrites_a_local_file() {
+    let w = world();
+    w.sync().await;
+    w.edit("Docs/Notes.html", "my own notes");
+    w.drive.rename("sheet", "Notes");
+
+    let first = w.try_sync(Deletions::Ask).await.unwrap();
+    assert_eq!(first.failures.len(), 1, "{:?}", first.failures);
+    assert_eq!(w.file("Docs/Notes.html").as_deref(), Some("my own notes"));
+
+    // Next time it is an untracked file in the shortcut's place: kept as a copy.
+    let second = w.sync().await;
+    assert_eq!(second.conflict_copies.len(), 1);
+    assert_eq!(
+        w.file("Docs/Notes (conflict).html").as_deref(),
+        Some("my own notes")
+    );
+    assert!(
+        w.file("Docs/Notes.html")
+            .unwrap()
+            .contains("spreadsheets/d/sheet")
+    );
+}
+
+/// `Docs` holds two folders named `Sub` (the second with `c2.txt`); a third
+/// one waits in `Other`, with an id that sorts before both.
+fn same_name_folders() -> World {
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_folder("docs", "sub2", "Sub")
+        .with_content("sub2", "c2", "c2.txt", "c2")
+        .with_folder("other", "sua", "Sub")
+        .with_content("sua", "c0", "c0.txt", "c0");
+    w
+}
+
+#[tokio::test]
+async fn a_same_name_folder_joining_arrives_in_one_sync() {
+    let w = same_name_folders();
+    w.sync().await;
+    w.drive.move_to("sua", "docs");
+
+    let report = w.sync().await;
+
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(
+        w.files(),
+        [
+            "Docs/Budget.html",
+            "Docs/Sub/c0.txt",
+            "Docs/Sub (2)/b.txt",
+            "Docs/Sub (3)/c2.txt",
+            "Docs/a.txt"
+        ]
+    );
+    let again = w.sync().await;
+    assert!(again.conflicts.is_empty(), "{:?}", again.conflicts);
+    assert_eq!((again.downloaded, again.moved, again.uploaded), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn folders_that_trade_names_in_drive_trade_them_locally() {
+    let mut w = world();
+    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()))
+        .with_folder("docs", "tub", "Tub")
+        .with_content("tub", "t", "t.txt", "tango");
+    w.sync().await;
+    w.drive.rename("sub", "Tub");
+    w.drive.rename("tub", "Sub");
+
+    let report = w.sync().await;
+
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(
+        w.files(),
+        [
+            "Docs/Budget.html",
+            "Docs/Sub/t.txt",
+            "Docs/Tub/b.txt",
+            "Docs/a.txt"
+        ]
+    );
+    assert_eq!((report.downloaded, report.moved), (0, 2));
+    let again = w.sync().await;
+    assert!(again.conflicts.is_empty(), "{:?}", again.conflicts);
+    assert_eq!((again.downloaded, again.moved, again.uploaded), (0, 0, 0));
+}

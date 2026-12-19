@@ -6,6 +6,10 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Fixed
+
+- Mirror mode: when files in a synced folder changed places in Drive (two files swapping names, or a file with the same name as others joining the folder, which renumbers the local copies), the sync could put one file's content in another's place, upload it to the wrong file in Drive and lose a local edit that had not been uploaded yet. Files and folders now move out of each other's way first and arrive in one sync, a file that cannot move is left untouched until the next sync, and a download never replaces a file other than its own. Reported in #47.
+
 ## [1.0.2] - 2026-12-14
 
 ### Fixed

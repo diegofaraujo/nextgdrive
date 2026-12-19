@@ -164,7 +164,90 @@ pub(super) fn plan(
         }
     }
 
+    let moves = {
+        let occupied: HashSet<&Path> = local
+            .keys()
+            .map(PathBuf::as_path)
+            .chain(remote.values().map(|w| w.path.as_path()))
+            .collect();
+        order_local_moves(std::mem::take(&mut planner.moves), &|path| {
+            occupied.contains(path)
+        })
+    };
+    planner.files.splice(0..0, moves);
+
     planner.finish(remote, tracked_files)
+}
+
+/// Local file moves in an order where none waits on a path another move has
+/// yet to leave. Files that trade places (a cycle) cannot be ordered: one of
+/// them steps aside under a temporary name first.
+fn order_local_moves(mut pending: Vec<LocalMove>, occupied: &dyn Fn(&Path) -> bool) -> Vec<Op> {
+    let mut ops = Vec::with_capacity(pending.len());
+    let mut asides: HashSet<PathBuf> = HashSet::new();
+    while !pending.is_empty() {
+        let sources: HashSet<PathBuf> = pending.iter().map(|m| m.from.clone()).collect();
+        let (ready, blocked): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|m| !sources.contains(&m.to));
+        pending = blocked;
+        if !ready.is_empty() {
+            ops.extend(ready.into_iter().map(|m| Op::MoveLocal {
+                id: m.id,
+                from: m.from,
+                to: m.to,
+            }));
+            continue;
+        }
+        // Each remaining move waits on another one's source, so following
+        // what they wait on from any of them ends up going round a cycle.
+        let on_cycle = {
+            let by_source: HashMap<&Path, usize> = pending
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.from.as_path(), i))
+                .collect();
+            let mut seen = HashSet::new();
+            let mut i = 0;
+            while seen.insert(i) {
+                i = by_source[pending[i].to.as_path()];
+            }
+            i
+        };
+        let m = &mut pending[on_cycle];
+        let aside = aside_path(&m.from, &m.id, &|path| {
+            occupied(path) || asides.contains(path)
+        });
+        asides.insert(aside.clone());
+        ops.push(Op::MoveLocal {
+            id: m.id.clone(),
+            from: std::mem::replace(&mut m.from, aside.clone()),
+            to: aside,
+        });
+    }
+    ops
+}
+
+const ASIDE_PREFIX: &str = ".nextgdrive-move-";
+
+/// Temporary place next to `from` for an item that must make way before it
+/// can take its own new place. Not an ignored name: if the sync stops in
+/// between, the next one finds the item there and moves it on.
+fn aside_path(from: &Path, id: &DriveItemId, occupied: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let name = format!("{ASIDE_PREFIX}{id}");
+    let mut candidate = from.with_file_name(&name);
+    let mut n = 2;
+    while occupied(&candidate) {
+        candidate = from.with_file_name(format!("{name}-{n}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Whether a path is a temporary place from [`aside_path`].
+pub(super) fn is_aside(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(ASIDE_PREFIX))
 }
 
 #[derive(Default)]
@@ -175,12 +258,22 @@ struct Planner {
     files: Vec<Op>,
     /// Folders removed after their content is gone, deepest first.
     cleanup: Vec<(PathBuf, Op)>,
+    /// Local file moves; they open the files phase, in the order
+    /// `order_local_moves` gives them.
+    moves: Vec<LocalMove>,
     /// Local paths already accounted for.
     claimed: HashSet<PathBuf>,
-    /// Local copies removed before anything is downloaded: a new Drive item
-    /// with the same name may take their place in the same sync.
+    /// Local copies gone before anything is downloaded (removed in the delete
+    /// phase, or moved by the local moves that open the files phase): a new
+    /// Drive item with the same name may take their place in the same sync.
     freed: HashSet<PathBuf>,
     deletions: usize,
+}
+
+struct LocalMove {
+    id: DriveItemId,
+    from: PathBuf,
+    to: PathBuf,
 }
 
 impl Planner {
@@ -262,6 +355,7 @@ impl Planner {
                             id: id(),
                             path: b.path.clone(),
                         });
+                        self.free(&b.path);
                     }
                     if moved || changed_remotely || changed_locally {
                         self.files.push(Op::Download(id()));
@@ -273,11 +367,12 @@ impl Planner {
                     });
                 } else {
                     if moved {
-                        self.files.push(Op::MoveLocal {
+                        self.moves.push(LocalMove {
                             id: id(),
                             from: b.path.clone(),
                             to: w.path.clone(),
                         });
+                        self.free(&b.path);
                     }
                     if changed_remotely {
                         self.files.push(Op::Download(id()));
@@ -314,7 +409,7 @@ impl Planner {
                 (Some(to), Some(w)) => {
                     self.claimed.insert(to.clone());
                     self.claimed.insert(w.path.clone());
-                    self.files.push(Op::MoveLocal {
+                    self.moves.push(LocalMove {
                         id: id(),
                         from: to.clone(),
                         to: w.path.clone(),
@@ -341,8 +436,8 @@ impl Planner {
         }
     }
 
-    /// The local copy at `path` is removed in the delete phase, which runs
-    /// before any download.
+    /// The local copy at `path` leaves before any download: it is removed in
+    /// the delete phase, or moved by the local moves that open the files phase.
     fn free(&mut self, path: &Path) {
         self.claimed.remove(path);
         self.freed.insert(path.to_owned());
@@ -404,56 +499,157 @@ impl Planner {
 
 /// Folder moves are resolved first, shallowest first, and every path below a
 /// moved folder is rewritten, so the items inside do not look moved one by one.
+///
+/// A move in Drive waits while a folder above it has a move pending, or while
+/// its destination is a folder that is itself about to move away. Folders
+/// that trade places (a cycle) cannot wait on each other: one of them steps
+/// aside under a temporary name first.
 fn follow_folder_moves(
     planner: &mut Planner,
     base: &mut BTreeMap<DriveItemId, SyncedItem>,
     remote: &mut BTreeMap<DriveItemId, Wanted>,
     local: &mut BTreeMap<PathBuf, LocalMetadata>,
 ) {
-    let mut folders: Vec<DriveItemId> = base
+    let mut pending: Vec<DriveItemId> = base
         .values()
         .filter(|b| b.kind == SyncedKind::Folder)
         .map(|b| b.id.clone())
         .collect();
-    folders.sort_by_key(|id| base[id].path.components().count());
-    for id in folders {
-        let (b_path, inode) = (base[&id].path.clone(), base[&id].local_inode);
-        let Some(w_path) = remote.get(&id).map(|w| w.path.clone()) else {
-            continue;
-        };
-        let here = local.get(&b_path).is_some_and(|m| m.is_dir);
-        if w_path != b_path && here && !local.contains_key(&w_path) {
-            // Moved in Drive.
-            planner.dirs.push(Op::MoveLocal {
-                id: id.clone(),
-                from: b_path.clone(),
-                to: w_path.clone(),
-            });
-            rename_prefix(local, &b_path, &w_path);
-            for b in base.values_mut() {
-                b.path = replace_prefix(&b.path, &b_path, &w_path);
-            }
-        } else if w_path == b_path && !here {
-            // Moved locally?
-            let known: HashSet<&PathBuf> = remote.values().map(|w| &w.path).collect();
-            let found = local
-                .iter()
-                .find(|(path, meta)| meta.is_dir && meta.inode == inode && !known.contains(path))
-                .map(|(path, _)| path.clone());
-            if let Some(to) = found {
-                planner.dirs.push(Op::MoveRemote {
-                    id: id.clone(),
-                    to: to.clone(),
+    while !pending.is_empty() {
+        pending.sort_by_key(|id| base[id].path.components().count());
+        // Not decided yet in this round or an earlier one.
+        let mut open: HashSet<DriveItemId> = pending.iter().cloned().collect();
+        // A waiting move, and the folder whose place it waits for.
+        let mut waits_on: HashMap<DriveItemId, DriveItemId> = HashMap::new();
+        let mut waiting = Vec::new();
+        let mut progress = false;
+        for id in std::mem::take(&mut pending) {
+            let (b_path, inode) = (base[&id].path.clone(), base[&id].local_inode);
+            let Some(w_path) = remote.get(&id).map(|w| w.path.clone()) else {
+                open.remove(&id);
+                continue;
+            };
+            let here = local.get(&b_path).is_some_and(|m| m.is_dir);
+            if w_path != b_path && here {
+                // Moved in Drive.
+                let above_moves = open.iter().any(|other| {
+                    other != &id
+                        && b_path.starts_with(&base[other].path)
+                        && moves_in_drive(other, base, remote, local)
                 });
-                for w in remote.values_mut() {
-                    w.path = replace_prefix(&w.path, &b_path, &to);
+                if above_moves {
+                    waiting.push(id);
+                } else if !local.contains_key(&w_path) {
+                    move_folder(planner, base, local, &id, &b_path, &w_path);
+                    open.remove(&id);
+                    progress = true;
+                } else if let Some(leaving) = base
+                    .values()
+                    .find(|o| {
+                        o.path == w_path
+                            && o.kind == SyncedKind::Folder
+                            && open.contains(&o.id)
+                            && moves_in_drive(&o.id, base, remote, local)
+                    })
+                    .map(|o| o.id.clone())
+                {
+                    waits_on.insert(id.clone(), leaving);
+                    waiting.push(id);
+                } else {
+                    // Something stays there: reported as a clash.
+                    open.remove(&id);
                 }
-                for b in base.values_mut() {
-                    b.path = replace_prefix(&b.path, &b_path, &to);
+                continue;
+            }
+            open.remove(&id);
+            if w_path == b_path && !here {
+                // Moved locally?
+                let known: HashSet<&PathBuf> = remote.values().map(|w| &w.path).collect();
+                let found = local
+                    .iter()
+                    .find(|(path, meta)| {
+                        meta.is_dir && meta.inode == inode && !known.contains(path)
+                    })
+                    .map(|(path, _)| path.clone());
+                if let Some(to) = found {
+                    planner.dirs.push(Op::MoveRemote {
+                        id: id.clone(),
+                        to: to.clone(),
+                    });
+                    for w in remote.values_mut() {
+                        w.path = replace_prefix(&w.path, &b_path, &to);
+                    }
+                    for b in base.values_mut() {
+                        b.path = replace_prefix(&b.path, &b_path, &to);
+                    }
                 }
             }
         }
+        pending = waiting;
+        if pending.is_empty() || progress {
+            continue;
+        }
+        // Nothing could move: folders trading places, unless what they wait
+        // for will not leave after all.
+        let Some(id) = on_cycle(&pending, &waits_on) else {
+            break;
+        };
+        let from = base[&id].path.clone();
+        let aside = aside_path(&from, &id, &|path| {
+            local.contains_key(path) || remote.values().any(|w| w.path == path)
+        });
+        move_folder(planner, base, local, &id, &from, &aside);
     }
+}
+
+/// Whether a tracked folder that is here moved in Drive.
+fn moves_in_drive(
+    id: &DriveItemId,
+    base: &BTreeMap<DriveItemId, SyncedItem>,
+    remote: &BTreeMap<DriveItemId, Wanted>,
+    local: &BTreeMap<PathBuf, LocalMetadata>,
+) -> bool {
+    let path = &base[id].path;
+    remote.get(id).is_some_and(|w| &w.path != path) && local.get(path).is_some_and(|m| m.is_dir)
+}
+
+/// Plans a local folder move and rewrites every path below it.
+fn move_folder(
+    planner: &mut Planner,
+    base: &mut BTreeMap<DriveItemId, SyncedItem>,
+    local: &mut BTreeMap<PathBuf, LocalMetadata>,
+    id: &DriveItemId,
+    from: &Path,
+    to: &Path,
+) {
+    planner.dirs.push(Op::MoveLocal {
+        id: id.clone(),
+        from: from.to_owned(),
+        to: to.to_owned(),
+    });
+    rename_prefix(local, from, to);
+    for b in base.values_mut() {
+        b.path = replace_prefix(&b.path, from, to);
+    }
+}
+
+/// A waiting folder move that is part of a cycle of moves waiting on each
+/// other, if there is one.
+fn on_cycle(
+    waiting: &[DriveItemId],
+    waits_on: &HashMap<DriveItemId, DriveItemId>,
+) -> Option<DriveItemId> {
+    waiting.iter().find_map(|start| {
+        let mut seen = HashSet::from([start]);
+        let mut current = start;
+        while let Some(next) = waits_on.get(current) {
+            if !seen.insert(next) {
+                return Some(next.clone());
+            }
+            current = next;
+        }
+        None
+    })
 }
 
 /// A folder deleted locally goes to the trash as one item, but only if all

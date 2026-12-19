@@ -1,13 +1,18 @@
 //! Carrying out a plan. Each operation that fails is reported and the rest
 //! goes on; the next sync retries from whatever state results.
+//!
+//! An item whose local move failed is left alone for the rest of the sync:
+//! its other operations were planned for the path it did not reach, where
+//! another item's file may still be. For the same reason a download only
+//! ever replaces the item's own copy.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nextgdrive_domain::local_name::{conflict_copy_name, drive_name, google_doc_shortcut};
 use nextgdrive_domain::{Account, DriveItem, DriveItemId, ItemKind};
 
-use super::plan::{Op, replace_prefix};
+use super::plan::{Op, is_aside, replace_prefix};
 use super::remote::Wanted;
 use super::{ConflictReason, SyncProgress, SyncReport};
 use crate::ports::{
@@ -32,6 +37,8 @@ pub(super) struct Executor<'a, A, C, D, F, T> {
     pub folders: BTreeMap<PathBuf, DriveItemId>,
     pub report: SyncReport,
     pub progress: SyncProgress,
+    /// Items whose local move failed, and what is inside such folders.
+    pub held: HashSet<DriveItemId>,
 }
 
 impl<A, C, D, F, T> Executor<'_, A, C, D, F, T>
@@ -73,11 +80,20 @@ where
                     | Op::UploadUpdate { .. }
             );
             let label = op_path(&op, &self.remote);
-            match self.apply(op).await {
+            let held = op_item(&op).is_some_and(|id| self.held.contains(id));
+            let failed_move = match &op {
+                Op::MoveLocal { id, from, .. } => Some((id.clone(), from.clone())),
+                _ => None,
+            };
+            let result = if held { Ok(()) } else { self.apply(op).await };
+            match result {
                 Ok(()) => {}
                 // Bookkeeping failures make the state unreliable: stop.
                 Err(e @ AppError::Storage(_)) if label.is_none() => return Err(e),
                 Err(e) => {
+                    if let Some((id, from)) = failed_move {
+                        self.hold(&id, &from);
+                    }
                     let path = self.dir.join(label.unwrap_or_default());
                     self.report.failures.push((path, e));
                 }
@@ -247,8 +263,29 @@ where
         self.fs
             .rename(&self.dir.join(from), &self.dir.join(to))
             .map_err(AppError::Storage)?;
-        self.report.moved += 1;
+        // A step aside is half of one move, not a move of its own.
+        if !is_aside(to) {
+            self.report.moved += 1;
+        }
         self.repath(id, from, to)
+    }
+
+    /// Leaves an item whose move from `from` failed, and everything inside it
+    /// if it is a folder, untouched for the rest of this sync.
+    fn hold(&mut self, id: &DriveItemId, from: &Path) {
+        self.held.insert(id.clone());
+        if self
+            .state
+            .get(id)
+            .is_some_and(|s| s.kind == SyncedKind::Folder)
+        {
+            let inside = self
+                .state
+                .values()
+                .filter(|s| s.path.starts_with(from))
+                .map(|s| s.id.clone());
+            self.held.extend(inside.collect::<Vec<_>>());
+        }
     }
 
     /// Records new paths for an item and, for folders, everything inside it.
@@ -378,6 +415,21 @@ where
     async fn download(&mut self, id: &DriveItemId) -> Result<(), AppError> {
         let w = self.wanted(id)?.clone();
         let path = self.dir.join(&w.path);
+        // Only the item's own copy may be replaced. Anything else there is
+        // another item's file that could not move away, or the user's.
+        let own = self.state.get(id).is_some_and(|s| s.path == w.path);
+        if !own
+            && self
+                .fs
+                .metadata(&path)
+                .map_err(AppError::Storage)?
+                .is_some()
+        {
+            return Err(AppError::Storage(PortError::new(format!(
+                "{} is in the way",
+                path.display()
+            ))));
+        }
         if let Some(parent) = path.parent() {
             self.fs.create_dir_all(parent).map_err(AppError::Storage)?;
         }
@@ -531,6 +583,24 @@ where
 enum UploadKind<'a> {
     New,
     Update(&'a DriveItemId),
+}
+
+/// The item an operation acts on, if any.
+fn op_item(op: &Op) -> Option<&DriveItemId> {
+    match op {
+        Op::Forget(id)
+        | Op::Trash(id)
+        | Op::MakeLocalDir(id)
+        | Op::Download(id)
+        | Op::DownloadOrAdopt(id)
+        | Op::Record(id)
+        | Op::RemoveLocal { id, .. }
+        | Op::MoveLocal { id, .. }
+        | Op::MoveRemote { id, .. }
+        | Op::UploadUpdate { id, .. }
+        | Op::ConflictCopy { id, .. } => Some(id),
+        Op::MakeRemoteDir { .. } | Op::UploadNew { .. } | Op::Keep { .. } => None,
+    }
 }
 
 /// Path an operation is about, for failure reports.
