@@ -205,7 +205,7 @@ impl Localizer {
         let format = self.tr("date-format");
         jiff::Timestamp::try_from(time)
             .map(|t| {
-                t.to_zoned(jiff::tz::TimeZone::system())
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime(&format)
                     .to_string()
             })
