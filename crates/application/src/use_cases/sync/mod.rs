@@ -11,7 +11,9 @@
 //! 4. If a synced folder vanished entirely (e.g. an unmounted disk), or many
 //!    files were deleted at once, nothing is trashed without confirmation.
 //! 5. Files are replaced only once their content is fully downloaded and its
-//!    MD5 matches Drive's.
+//!    MD5 matches Drive's, and only an item's own copy is ever replaced: a
+//!    local move never overwrites, and an item whose move failed is left
+//!    alone until the next sync.
 
 mod apply;
 mod local;
@@ -21,7 +23,7 @@ mod remote;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use nextgdrive_domain::{Account, DriveItemId, ItemKind};
@@ -230,6 +232,7 @@ where
             folders,
             report,
             progress: SyncProgress::default(),
+            held: HashSet::new(),
         };
         executor.run(plan.ops, on_progress).await?;
         Ok(executor.report)
