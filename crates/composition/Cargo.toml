@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-jiff = "0.2.38"
+jiff = "1.1.1"
 nextgdrive-adapter-cache = { path = "../adapter-cache" }
 nextgdrive-adapter-config = { path = "../adapter-config" }
 nextgdrive-adapter-dbus = { path = "../adapter-dbus" }
