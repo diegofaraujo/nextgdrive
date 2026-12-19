@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 fluent-templates = "0.15.1"
-jiff = "0.2.38"
+jiff = "1.1.1"
 nextgdrive-application = { path = "../application" }
 nextgdrive-domain = { path = "../domain" }
 sys-locale = "0.3.2"
