@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-cache"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "nextgdrive-application",
  "nextgdrive-domain",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-config"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "nextgdrive-application",
  "nextgdrive-domain",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-dbus"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde",
  "tokio",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-fuse"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "fuser",
  "nextgdrive-application",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-google"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "humantime",
  "nextgdrive-application",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-keyring"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "nextgdrive-application",
  "nextgdrive-domain",
@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-localfs"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "md-5 0.11.0",
  "nextgdrive-application",
@@ -1761,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-adapter-sqlite"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "nextgdrive-application",
  "nextgdrive-domain",
@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-application"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "md-5 0.11.0",
  "nextgdrive-domain",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-cli"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "clap",
  "nextgdrive-adapter-dbus",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-composition"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "jiff",
  "nextgdrive-adapter-cache",
@@ -1814,14 +1814,14 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-domain"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "nextgdrive-gui"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "ashpd",
  "glib-build-tools",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "nextgdrive-i18n"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "fluent-templates",
  "jiff",
