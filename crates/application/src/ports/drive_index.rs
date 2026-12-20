@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -52,6 +53,26 @@ pub trait DriveIndex: Sync {
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError>;
 
+    /// The local names recorded for items in `folder` (see `set_local_names`).
+    fn local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+    ) -> Result<HashMap<DriveItemId, String>, PortError>;
+
+    /// Records the local names a mount shows in `folder` where numbering
+    /// alone would not tell them (same-name siblings), replacing those
+    /// recorded before, so they stay the same after a restart and every
+    /// process names those items alike. Kept across rebuilds. It may skip
+    /// recording while the index is busy (rebuilding): callers record again
+    /// whenever what they show differs from what is recorded.
+    fn set_local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+        names: &HashMap<DriveItemId, String>,
+    ) -> Result<(), PortError>;
+
     /// Deletes the account's index (when the account is removed).
     fn forget(&self, account: &AccountId) -> Result<(), PortError>;
 }
@@ -95,6 +116,23 @@ impl<T: DriveIndex + Send> DriveIndex for Arc<T> {
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
         (**self).children(account, folder)
+    }
+
+    fn local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+    ) -> Result<HashMap<DriveItemId, String>, PortError> {
+        (**self).local_names(account, folder)
+    }
+
+    fn set_local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+        names: &HashMap<DriveItemId, String>,
+    ) -> Result<(), PortError> {
+        (**self).set_local_names(account, folder, names)
     }
 
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {

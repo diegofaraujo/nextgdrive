@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 
 use nextgdrive_domain::{Account, Drive, DriveItem, DriveItemId, StorageQuota, TrashedItem};
@@ -77,6 +78,15 @@ pub trait DriveService: Sync {
     fn known_drives(&self) -> Option<Vec<Drive>> {
         None
     }
+
+    /// Local names recorded for items in `folder`, where there is an index
+    /// (see `DriveIndex::local_names`).
+    fn local_names(&self, _folder: &DriveItemId) -> HashMap<DriveItemId, String> {
+        HashMap::new()
+    }
+
+    /// Records them, where there is an index (see `DriveIndex::set_local_names`).
+    fn set_local_names(&self, _folder: &DriveItemId, _names: &HashMap<DriveItemId, String>) {}
 
     /// Items directly inside a folder, excluding trashed ones.
     fn children(

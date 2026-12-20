@@ -1,7 +1,8 @@
 //! The index of streamed accounts' Drives in a SQLite database.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::SystemTime;
 
 use nextgdrive_application::ports::{DriveIndex, IndexStatus, ItemChange, PortError};
@@ -49,6 +50,14 @@ CREATE TABLE IF NOT EXISTS index_parents (
     PRIMARY KEY (account_id, parent_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS index_parents_by_item ON index_parents (account_id, item_id);
+-- Names mounts show for same-name siblings; kept across rebuilds.
+CREATE TABLE IF NOT EXISTS index_local_names (
+    account_id TEXT NOT NULL,
+    folder_id  TEXT NOT NULL,
+    item_id    TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    PRIMARY KEY (account_id, folder_id, item_id)
+);
 ";
 
 const ITEM_COLUMNS: &str = "i.item_id, i.name, i.kind, i.size, i.md5, i.url, i.modified, i.parents, \
@@ -95,6 +104,20 @@ impl SqliteDriveIndex {
             .writer
             .lock()
             .map_err(|_| PortError::new("index lock poisoned"))?;
+        let tx = connection.transaction().map_err(PortError::new)?;
+        f(tx).map_err(PortError::new)
+    }
+
+    /// Like `write`, but does nothing while another write (a rebuild) runs.
+    fn try_write(
+        &self,
+        f: impl FnOnce(Transaction<'_>) -> rusqlite::Result<()>,
+    ) -> Result<(), PortError> {
+        let mut connection = match self.writer.try_lock() {
+            Ok(connection) => connection,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => return Err(PortError::new("index lock poisoned")),
+        };
         let tx = connection.transaction().map_err(PortError::new)?;
         f(tx).map_err(PortError::new)
     }
@@ -350,9 +373,55 @@ impl DriveIndex for SqliteDriveIndex {
         })
     }
 
+    fn local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+    ) -> Result<HashMap<DriveItemId, String>, PortError> {
+        self.read(|c| {
+            c.prepare_cached(
+                "SELECT item_id, name FROM index_local_names
+                 WHERE account_id = ?1 AND folder_id = ?2",
+            )?
+            .query_map(params![account.as_str(), folder.as_str()], |row| {
+                Ok((DriveItemId::new(row.get::<_, String>(0)?), row.get(1)?))
+            })?
+            .collect()
+        })
+    }
+
+    fn set_local_names(
+        &self,
+        account: &AccountId,
+        folder: &DriveItemId,
+        names: &HashMap<DriveItemId, String>,
+    ) -> Result<(), PortError> {
+        let (account, folder) = (account.as_str(), folder.as_str());
+        self.try_write(|tx| {
+            tx.execute(
+                "DELETE FROM index_local_names WHERE account_id = ?1 AND folder_id = ?2",
+                params![account, folder],
+            )?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO index_local_names (account_id, folder_id, item_id, name)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (id, name) in names {
+                    insert.execute(params![account, folder, id.as_str(), name])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {
         self.write(|tx| {
             delete_account(&tx, account.as_str())?;
+            tx.execute(
+                "DELETE FROM index_local_names WHERE account_id = ?1",
+                params![account.as_str()],
+            )?;
             tx.commit()
         })
     }
@@ -553,5 +622,41 @@ mod tests {
         assert!(ids(&ana).is_empty());
         assert!(index.drives(&ana).unwrap().is_empty());
         assert_eq!(ids(&bob), ["b"]);
+    }
+
+    #[test]
+    fn local_names_survive_rebuilds_and_go_with_the_account() {
+        let (_dir, index) = open();
+        let (ana, bob) = (AccountId::new("ana"), AccountId::new("bob"));
+        let (docs, other) = (DriveItemId::new("docs"), DriveItemId::new("other"));
+        let names = |pairs: &[(&str, &str)]| -> HashMap<DriveItemId, String> {
+            pairs
+                .iter()
+                .map(|(id, name)| (DriveItemId::new(*id), (*name).to_owned()))
+                .collect()
+        };
+        let kept = names(&[("b", "report.txt"), ("a", "report (2).txt")]);
+        index.set_local_names(&ana, &docs, &kept).unwrap();
+        index
+            .set_local_names(&ana, &other, &names(&[("c", "x (2).txt")]))
+            .unwrap();
+        index
+            .set_local_names(&bob, &docs, &names(&[("d", "y (2).txt")]))
+            .unwrap();
+        index
+            .rebuild(&ana, &drives(), &[], "c", SystemTime::now())
+            .unwrap();
+        assert_eq!(index.local_names(&ana, &docs).unwrap(), kept);
+
+        // Replaced as a whole.
+        let one = names(&[("b", "report (2).txt")]);
+        index.set_local_names(&ana, &docs, &one).unwrap();
+        assert_eq!(index.local_names(&ana, &docs).unwrap(), one);
+        index.set_local_names(&ana, &docs, &HashMap::new()).unwrap();
+        assert!(index.local_names(&ana, &docs).unwrap().is_empty());
+
+        index.forget(&ana).unwrap();
+        assert!(index.local_names(&ana, &other).unwrap().is_empty());
+        assert_eq!(index.local_names(&bob, &docs).unwrap().len(), 1);
     }
 }

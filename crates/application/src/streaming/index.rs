@@ -2,6 +2,7 @@
 //! computer (`ports::DriveIndex`), so streamed folders open without asking
 //! Drive, also offline and right after a restart.
 
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
 use nextgdrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId};
@@ -160,6 +161,18 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     fn known_children(&self, folder: &DriveItemId) -> Option<Vec<DriveItem>> {
         self.ready()
             .then(|| self.index.children(&self.account, folder).ok())?
+    }
+
+    /// Unlike listings, recorded before the index is built too.
+    fn local_names(&self, folder: &DriveItemId) -> HashMap<DriveItemId, String> {
+        self.index
+            .local_names(&self.account, folder)
+            .unwrap_or_default()
+    }
+
+    /// If recording fails, the mount records them with its next listing.
+    fn set_local_names(&self, folder: &DriveItemId, names: &HashMap<DriveItemId, String>) {
+        let _ = self.index.set_local_names(&self.account, folder, names);
     }
 
     async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
