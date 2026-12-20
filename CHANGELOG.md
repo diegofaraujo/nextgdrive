@@ -6,6 +6,8 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-19
+
 ### Changed
 
 - Mirror mode: local copies keep their names when a file or folder with the same name joins or leaves their Drive folder. A newcomer takes the next free number (`report (3).txt`) instead of the files already there being renumbered, so a path never starts meaning another file.
@@ -83,7 +85,8 @@ First release.
 - Tray app with notifications and start at login; command-line interface with the same features.
 - English, Portuguese (Brazil) and Spanish.
 
-[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/diegofaraujo/nextgdrive/compare/v0.1.3...v1.0.0

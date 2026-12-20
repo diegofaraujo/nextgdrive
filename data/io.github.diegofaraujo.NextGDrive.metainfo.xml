@@ -84,6 +84,16 @@
   </branding>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.3" date="2026-12-19">
+      <description>
+        <ul>
+          <li>Files with the same name in a folder keep their names when another one joins or leaves, in mirrored and streamed folders</li>
+          <li>Fixed: in mirrored folders, files changing places in Google Drive could put one file's content in another's place and lose a local edit</li>
+          <li>Fixed: in streamed folders, saving a file could write into another file with the same name</li>
+          <li>Fixed: a folder with the same name as a synced folder appearing in Google Drive stopped the sync</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.2" date="2026-12-14">
       <description>
         <ul>
