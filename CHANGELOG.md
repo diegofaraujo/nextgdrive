@@ -6,6 +6,15 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Changed
+
+- Streaming mode: a file that a program keeps open and goes on writing is uploaded in the background once it has been unchanged for 2 seconds, instead of every 2 seconds while being written.
+
+### Fixed
+
+- Streaming mode: when a file was uploaded while a program still had it open (after an `fsync`, or a pause while writing it), the program's next write failed with "permission denied", leaving only the first part in Drive. The file now stays writable until the program closes it. Reported in #56.
+- Streaming mode: a file opened for writing and closed without changes stayed in the list of files to upload, which kept its later versions in Drive from showing and the account from switching to mirror mode.
+
 ## [1.0.3] - 2026-12-19
 
 ### Changed

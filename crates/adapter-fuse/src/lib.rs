@@ -26,6 +26,9 @@ const TTL: Duration = Duration::from_secs(1);
 const BLOCK_SIZE: u32 = 4096;
 const O_ACCMODE: i32 = 0o3;
 const O_TRUNC: i32 = 0o1000;
+/// Handles of open files: only those open for writing are told apart.
+const READING: FileHandle = FileHandle(0);
+const WRITING: FileHandle = FileHandle(1);
 
 /// What the filesystem needs from the application.
 pub trait StreamBackend: Send + Sync + 'static {
@@ -42,11 +45,13 @@ pub trait StreamBackend: Send + Sync + 'static {
         offset: u64,
         size: u32,
     ) -> impl Future<Output = Result<Vec<u8>, StreamError>> + Send;
+    /// Creates a file and opens it for writing, until `release`.
     fn create(
         &self,
         dir: NodeId,
         name: &str,
     ) -> impl Future<Output = Result<Entry, StreamError>> + Send;
+    /// Opens a file for writing, until `release`.
     fn open_write(
         &self,
         id: NodeId,
@@ -57,6 +62,9 @@ pub trait StreamBackend: Send + Sync + 'static {
     -> impl Future<Output = Result<(), StreamError>> + Send;
     /// A program closed (or synced) the file: upload what changed.
     fn flush(&self, id: NodeId) -> impl Future<Output = Result<(), StreamError>> + Send;
+    /// A file open for writing was closed for good (`flush` also comes when
+    /// one of several descriptors of the same open file is closed).
+    fn release(&self, id: NodeId) -> Result<(), StreamError>;
     fn mkdir(
         &self,
         dir: NodeId,
@@ -225,7 +233,8 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
             if writing && let Err(e) = backend.open_write(ino.0, truncate).await {
                 return reply.error(errno(&*backend, &e));
             }
-            reply.opened(FileHandle(0), FopenFlags::empty());
+            let handle = if writing { WRITING } else { READING };
+            reply.opened(handle, FopenFlags::empty());
         });
     }
 
@@ -283,6 +292,27 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         });
     }
 
+    fn release(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        if fh != WRITING {
+            return reply.ok();
+        }
+        self.spawn(|backend, _| async move {
+            match backend.release(ino.0) {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(errno(&*backend, &e)),
+            }
+        });
+    }
+
     fn fsync(
         &self,
         _req: &Request,
@@ -322,7 +352,7 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
                     &TTL,
                     &owner.file_attr(&entry.attr),
                     Generation(0),
-                    FileHandle(0),
+                    WRITING,
                     FopenFlags::empty(),
                 ),
                 Err(e) => reply.error(errno(&*backend, &e)),
@@ -538,6 +568,7 @@ pub fn mount<B: StreamBackend>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::UNIX_EPOCH;
 
     use nextgdrive_application::streaming::ROOT;
@@ -605,6 +636,9 @@ mod tests {
             Err(StreamError::NotPermitted)
         }
         async fn flush(&self, _: NodeId) -> Result<(), StreamError> {
+            Ok(())
+        }
+        fn release(&self, _: NodeId) -> Result<(), StreamError> {
             Ok(())
         }
         async fn mkdir(&self, _: NodeId, _: &str) -> Result<Entry, StreamError> {
@@ -687,7 +721,11 @@ mod tests {
 
     /// A writable tree in memory.
     #[derive(Default)]
-    struct InMemory(std::sync::Mutex<std::collections::BTreeMap<NodeId, Node>>);
+    struct InMemory(
+        std::sync::Mutex<std::collections::BTreeMap<NodeId, Node>>,
+        /// Files open for writing.
+        std::sync::atomic::AtomicIsize,
+    );
 
     impl InMemory {
         fn attr_of(id: NodeId, node: &Node) -> NodeAttr {
@@ -759,9 +797,11 @@ mod tests {
             })
         }
         async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
             Ok(self.add(dir, name, NodeKind::File))
         }
         async fn open_write(&self, id: NodeId, truncate: bool) -> Result<(), StreamError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
             self.with(id, |node| {
                 if truncate {
                     node.data.clear();
@@ -781,6 +821,10 @@ mod tests {
             self.with(id, |node| node.data.resize(len as usize, 0))
         }
         async fn flush(&self, _: NodeId) -> Result<(), StreamError> {
+            Ok(())
+        }
+        fn release(&self, _: NodeId) -> Result<(), StreamError> {
+            self.1.fetch_sub(1, Ordering::Relaxed);
             Ok(())
         }
         async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
@@ -818,7 +862,7 @@ mod tests {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
         let dir = tempfile::tempdir_in(home).unwrap();
         let backend = Arc::new(InMemory::default());
-        let mounted = mount(backend, dir.path(), runtime.handle().clone()).unwrap();
+        let mounted = mount(backend.clone(), dir.path(), runtime.handle().clone()).unwrap();
 
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
@@ -841,5 +885,12 @@ mod tests {
         std::fs::remove_dir(&folder).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         drop(mounted);
+        // Closing is told once per opening for writing, and never for reading.
+        // The kernel sends it without making `close` wait.
+        let closed = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            backend.1.load(Ordering::Relaxed) == 0
+        });
+        assert!(closed, "{} left open", backend.1.load(Ordering::Relaxed));
     }
 }

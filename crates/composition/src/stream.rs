@@ -192,6 +192,10 @@ impl StreamBackend for AccountStream {
         Ok(())
     }
 
+    fn release(&self, id: NodeId) -> Result<(), StreamError> {
+        self.fs().release(id)
+    }
+
     async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
         self.fs().mkdir(dir, name).await
     }

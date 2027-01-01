@@ -8,12 +8,16 @@
 //! - Deleting trashes (or, for others' items, removes from My Drive).
 //! - Editors' temporary files are never uploaded; renaming one over a file
 //!   uploads its content as a new version of that file.
+//! - A file open for writing stays staged, also once uploaded (on `fsync`, or
+//!   in a pause between writes), until the last program writing to it closes
+//!   it: the next write may come at any time.
 //! - A file uploads once at a time, and so does each Drive file. What
 //!   happens to it meanwhile (deleting, renaming, saving over it) is applied
 //!   when that upload ends.
 
 use std::time::{Instant, SystemTime};
 
+use md5::{Digest, Md5};
 use nextgdrive_domain::local_name::{conflict_copy_name, drive_name, is_ignored};
 use nextgdrive_domain::{DriveItem, DriveItemId, ItemKind};
 
@@ -58,7 +62,6 @@ struct Sent {
     created: Option<(DriveItemId, String)>,
     /// The original file, when the upload became a conflict copy of it.
     current: Option<DriveItem>,
-    len: u64,
 }
 
 /// Marks a staged file as uploading until dropped (see `claim_upload`).
@@ -87,7 +90,14 @@ where
 {
     /// Picks up files staged before a restart, so they are shown and uploaded.
     pub fn recover(&self) -> Result<usize, AppError> {
-        let files = self.staging.list().map_err(AppError::Storage)?;
+        let mut files = Vec::new();
+        for file in self.staging.list().map_err(AppError::Storage)? {
+            if self.is_base(&file)? {
+                self.staging.remove(&file.key).map_err(AppError::Storage)?;
+            } else {
+                files.push(file);
+            }
+        }
         let mut lens = Vec::with_capacity(files.len());
         for file in &files {
             lens.push(self.staging.len(&file.key).map_err(AppError::Storage)?);
@@ -107,6 +117,7 @@ where
                     uploaded: 0,
                     changed: Instant::now(),
                     retry_after: None,
+                    saved: None,
                 },
             );
         }
@@ -114,9 +125,34 @@ where
         Ok(files.len())
     }
 
+    /// Whether a staged file holds just the version it was begun from: still
+    /// open, but with everything uploaded, when the mount ended. Uploading it
+    /// again could only make a conflict copy of old content.
+    fn is_base(&self, file: &StagedFile) -> Result<bool, AppError> {
+        let StagedTarget::Existing { base_version, .. } = &file.target else {
+            return Ok(false);
+        };
+        let mut hash = Md5::new();
+        let mut offset = 0;
+        loop {
+            let data = self
+                .staging
+                .read_at(&file.key, offset, 1 << 20)
+                .map_err(AppError::Storage)?;
+            if data.is_empty() {
+                break;
+            }
+            hash.update(&data);
+            offset += data.len() as u64;
+        }
+        let md5: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(md5 == *base_version)
+    }
+
     /// Uploads staged files with changes not in Drive yet: edits of existing
-    /// files, and new files left unchanged for `new_file_quiet`. Files whose
-    /// last upload failed wait for `retry_backoff`.
+    /// files, and new files left unchanged for `new_file_quiet`. So do files
+    /// still open for writing, not to upload every stage of a long write.
+    /// Files whose last upload failed wait for `retry_backoff`.
     pub async fn upload_pending(&self) -> Vec<(String, Result<UploadOutcome, AppError>)> {
         let config = self.state.config;
         let keys: Vec<(String, String)> = {
@@ -126,9 +162,10 @@ where
                 .values()
                 .filter(|s| s.dirty() && !is_ignored(&s.file.name))
                 .filter(|s| s.retry_after.is_none_or(|at| Instant::now() >= at))
-                .filter(|s| match s.file.target {
-                    StagedTarget::Existing { .. } => true,
-                    StagedTarget::New { .. } => s.changed.elapsed() >= config.new_file_quiet,
+                .filter(|s| {
+                    let closed_edit = matches!(s.file.target, StagedTarget::Existing { .. })
+                        && !table.is_open(&s.file.key);
+                    closed_edit || s.changed.elapsed() >= config.new_file_quiet
                 })
                 .map(|s| (s.file.key.clone(), s.file.name.clone()))
                 .collect()
@@ -140,8 +177,12 @@ where
         results
     }
 
+    /// Creates a file and opens it for writing, until [`release`](Self::release).
     pub async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
         if let Some(result) = self.create_local(dir, name) {
+            if let Ok(entry) = &result {
+                self.add_writer(entry.attr.id);
+            }
             return result;
         }
         let parent = self.folder_of(dir)?;
@@ -171,8 +212,10 @@ where
                 uploaded: 0,
                 changed: Instant::now(),
                 retry_after: None,
+                saved: None,
             },
         );
+        *table.writers.entry(id).or_default() += 1;
         table.invalidate(dir);
         let attr = table.attr(id).expect("just added");
         Ok(Entry {
@@ -181,9 +224,47 @@ where
         })
     }
 
+    /// Opens a file for writing, until [`release`](Self::release).
+    pub async fn open_write(&self, node: NodeId, truncate: bool) -> Result<(), StreamError> {
+        // Counted first, so an upload ending meanwhile does not unstage it.
+        self.add_writer(node);
+        let result = self.stage(node, truncate).await;
+        if result.is_err() {
+            let _ = self.release(node);
+        }
+        result
+    }
+
+    /// A program closed a file it had open for writing. After the last one,
+    /// a file with nothing left to upload stops being staged.
+    pub fn release(&self, node: NodeId) -> Result<(), StreamError> {
+        let settled = {
+            let mut table = self.state.table();
+            match table.writers.get_mut(&node) {
+                Some(count) if *count > 1 => *count -= 1,
+                _ => {
+                    table.writers.remove(&node);
+                }
+            }
+            match table.content(node) {
+                Some(Content::Staged(key)) => table.settle(&key).map(|saved| (key, saved)),
+                _ => None,
+            }
+        };
+        if let Some((key, saved)) = settled {
+            self.cache_staged(&key, &saved);
+            self.staging.remove(&key).map_err(AppError::Storage)?;
+        }
+        Ok(())
+    }
+
+    fn add_writer(&self, node: NodeId) {
+        *self.state.table().writers.entry(node).or_default() += 1;
+    }
+
     /// Prepares a file for writing: its content moves to the staging area
     /// (none of it if `truncate`).
-    pub async fn open_write(&self, node: NodeId, truncate: bool) -> Result<(), StreamError> {
+    async fn stage(&self, node: NodeId, truncate: bool) -> Result<(), StreamError> {
         if self.resize_local(node, if truncate { 0 } else { u64::MAX }) {
             return Ok(());
         }
@@ -242,6 +323,7 @@ where
                 }
                 let mut table = self.state.table();
                 table.staged_by_drive.insert(id, file.key.clone());
+                let saved = table.nodes.get(&node).cloned();
                 if let Some(node) = table.nodes.get_mut(&node) {
                     node.content = Content::Staged(file.key.clone());
                 }
@@ -254,6 +336,7 @@ where
                         uploaded: 0,
                         changed: Instant::now(),
                         retry_after: None,
+                        saved,
                     },
                 );
                 Ok(())
@@ -287,13 +370,14 @@ where
             return Ok(());
         }
         if self.staged_key(node).is_err() {
-            self.open_write(node, len == 0).await?;
+            self.stage(node, len == 0).await?;
         }
         let key = self.staged_key(node)?;
         self.resize(&key, len)
     }
 
-    /// Called when a program closes the file: uploads edits of existing files.
+    /// Called when a program closes or syncs the file: uploads edits of
+    /// existing files.
     pub async fn flush(&self, node: NodeId) -> Result<Option<UploadOutcome>, StreamError> {
         let Ok(key) = self.staged_key(node) else {
             return Ok(None);
@@ -579,7 +663,6 @@ where
             item,
             created,
             current,
-            len,
         } = match self.send(key, &file).await {
             Ok(sent) => sent,
             // Deleted or saved over meanwhile, and its content with it (which
@@ -627,7 +710,7 @@ where
                     Err(e) => {
                         // Its content is in Drive under the old name: record
                         // it, so it is not uploaded twice.
-                        self.finish_upload(key, generation, &item, None, len)?;
+                        self.finish_upload(key, generation, &item, None)?;
                         return Err(AppError::Drive(e));
                     }
                 }
@@ -637,7 +720,7 @@ where
         let outcome = UploadOutcome {
             conflict_copy: current.as_ref().and(created.map(|(_, name)| name)),
         };
-        self.finish_upload(key, generation, &item, current.as_ref(), len)?;
+        self.finish_upload(key, generation, &item, current.as_ref())?;
         Ok(outcome)
     }
 
@@ -711,7 +794,6 @@ where
             item,
             created,
             current,
-            len,
         })
     }
 
@@ -752,19 +834,24 @@ where
         generation: u64,
         item: &DriveItem,
         current: Option<&DriveItem>,
-        len: u64,
     ) -> Result<(), AppError> {
-        if current.is_none() {
-            self.cache_staged(key, item, len);
-        }
         let mut table = self.state.table();
+        let open = table.is_open(key);
+        let node = table.node_of_staged(key);
         let Some(staging) = table.staged.get_mut(key) else {
             return Ok(()); // Deleted meanwhile.
         };
-        if staging.generation != generation {
-            // Written to during the upload: keep it staged, as an edit of what
-            // was just uploaded.
-            staging.uploaded = generation;
+        staging.uploaded = generation;
+        staging.retry_after = None;
+        let in_use = staging.dirty() || open;
+        // A file in use goes on as an edit of what was just uploaded, even
+        // if that is a conflict copy; otherwise the original shows again.
+        let shown = current.filter(|_| !in_use).unwrap_or(item);
+        staging.saved = content_of(shown).map(|content| Node {
+            content,
+            modified: shown.modified,
+        });
+        if in_use {
             let previous = std::mem::replace(
                 &mut staging.file.target,
                 StagedTarget::Existing {
@@ -772,6 +859,9 @@ where
                     base_version: version_of(item),
                 },
             );
+            if current.is_some() {
+                staging.file.name = item.name.clone();
+            }
             let file = staging.file.clone();
             // Listing the folder must show this staged content, not Drive's.
             if let StagedTarget::Existing { id, .. } = previous {
@@ -780,45 +870,32 @@ where
             table
                 .staged_by_drive
                 .insert(item.id.clone(), key.to_owned());
+            // And under the same node, which the program has open.
+            if let Some(node) = node {
+                table.link(node, &item.id, current.map(|c| &c.id));
+                if current.is_some() {
+                    table.shown.remove(&node);
+                }
+            }
             drop(table);
             return self.staging.update(&file).map_err(AppError::Storage);
         }
-        let staging = table.staged.remove(key).expect("checked above");
-        if let StagedTarget::Existing { id, .. } = &staging.file.target {
-            table.staged_by_drive.remove(id);
-        }
-        if let Some(node) = table.node_of_staged(key) {
-            let shown = current.unwrap_or(item);
-            if let Some(content) = content_of(shown) {
-                table.nodes.insert(
-                    node,
-                    Node {
-                        content,
-                        modified: shown.modified,
-                    },
-                );
-            }
-            let dirs: Vec<NodeId> = table
-                .by_key
-                .iter()
-                .filter(|(_, n)| **n == node)
-                .map(|((dir, _), _)| *dir)
-                .collect();
-            for dir in dirs {
-                table.by_key.insert((dir, shown.id.to_string()), node);
-                table.invalidate(dir);
-            }
-        }
+        let saved = table.settle(key);
         drop(table);
+        if let (Some(saved), None) = (saved, current) {
+            self.cache_staged(key, &saved);
+        }
         self.staging.remove(key).map_err(AppError::Storage)
     }
 
     /// Puts uploaded content in the block cache, so reading it back does not
     /// download it again. Best effort.
-    fn cache_staged(&self, key: &str, item: &DriveItem, len: u64) {
+    fn cache_staged(&self, key: &str, saved: &Content) {
+        let Content::File { id, size, version } = saved else {
+            return;
+        };
         let block_size = self.state.config.block_size;
-        let version = version_of(item);
-        for index in 0..len.div_ceil(block_size) {
+        for index in 0..size.div_ceil(block_size) {
             let Ok(data) = self
                 .staging
                 .read_at(key, index * block_size, block_size as usize)
@@ -826,7 +903,7 @@ where
                 return;
             };
             let block = BlockKey {
-                file: item.id.clone(),
+                file: id.clone(),
                 version: version.clone(),
                 index,
             };

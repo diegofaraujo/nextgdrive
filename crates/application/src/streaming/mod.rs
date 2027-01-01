@@ -176,6 +176,9 @@ struct Staging {
     changed: Instant,
     /// Set after a failed upload, for `retry_backoff`.
     retry_after: Option<Instant>,
+    /// What is in Drive for this file, shown again once no program has it
+    /// open for writing and nothing is left to upload. `None` until known.
+    saved: Option<Node>,
 }
 
 impl Staging {
@@ -209,6 +212,9 @@ struct Table {
     /// Kept apart from `staged`, as a staged file can be deleted or replaced
     /// while it uploads.
     uploading: HashMap<String, Option<DriveItemId>>,
+    /// How many times each file is open for writing. It stays staged
+    /// meanwhile, even once uploaded: the next write may come at any time.
+    writers: HashMap<NodeId, usize>,
     /// Children that exist only on this computer, per folder.
     local_children: HashMap<NodeId, Vec<(String, NodeId)>>,
     next: NodeId,
@@ -271,6 +277,55 @@ impl Table {
             .iter()
             .find(|(_, node)| matches!(&node.content, Content::Staged(k) if k == key))
             .map(|(id, _)| *id)
+    }
+
+    /// Whether a program has the staged file open for writing.
+    fn is_open(&self, key: &str) -> bool {
+        self.writers.keys().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|n| matches!(&n.content, Content::Staged(k) if k == key))
+        })
+    }
+
+    /// Makes `node` the one shown for a Drive item, in the folders it is in,
+    /// instead of for `replaced`.
+    fn link(&mut self, node: NodeId, item: &DriveItemId, replaced: Option<&DriveItemId>) {
+        let dirs: Vec<NodeId> = self
+            .by_key
+            .iter()
+            .filter(|(_, n)| **n == node)
+            .map(|((dir, _), _)| *dir)
+            .collect();
+        for dir in dirs {
+            if let Some(replaced) = replaced {
+                self.by_key.remove(&(dir, replaced.to_string()));
+            }
+            self.by_key.insert((dir, item.to_string()), node);
+            self.invalidate(dir);
+        }
+    }
+
+    /// Ends the editing of a staged file whose content is all in Drive and
+    /// that no program has open for writing: its node shows Drive's file
+    /// again. Returns that, for the caller to remove the staged content.
+    fn settle(&mut self, key: &str) -> Option<Content> {
+        let staging = self.staged.get(key)?;
+        if staging.dirty() || self.is_open(key) {
+            return None;
+        }
+        let saved = staging.saved.clone()?;
+        let staging = self.staged.remove(key)?;
+        if let StagedTarget::Existing { id, .. } = &staging.file.target {
+            self.staged_by_drive.remove(id);
+        }
+        if let Some(node) = self.node_of_staged(key) {
+            self.nodes.insert(node, saved.clone());
+            if let Content::File { id, .. } | Content::Shortcut { id, .. } = &saved.content {
+                self.link(node, id, None);
+            }
+        }
+        Some(saved.content)
     }
 
     /// Forgets a folder listing, so the next request asks Drive again.
