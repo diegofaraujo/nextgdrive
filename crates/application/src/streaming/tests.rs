@@ -301,6 +301,7 @@ async fn new_files_are_uploaded_when_closed() {
     let file = w.fs().create(docs, "new.txt").await.unwrap();
     w.fs().write(file.attr.id, 0, b"hello").unwrap();
     w.fs().flush(file.attr.id).await.unwrap();
+    w.fs().release(file.attr.id).unwrap();
     assert!(
         w.drive.find("docs", "new.txt").is_none(),
         "new files wait for a quiet moment"
@@ -617,6 +618,7 @@ async fn an_edit_is_uploaded_once_when_closing_and_retrying_overlap() {
     assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
     assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 1);
     assert_eq!(w.drive.content("a").as_deref(), Some("saved"));
+    w.fs().release(a).unwrap();
     assert_eq!(w.staging.count(), 0);
 }
 
@@ -628,6 +630,7 @@ async fn a_new_file_renamed_while_it_uploads_keeps_its_new_name() {
     let file = w.fs().create(docs, "Untitled").await.unwrap();
     w.fs().write(file.attr.id, 0, b"notes").unwrap();
 
+    w.fs().release(file.attr.id).unwrap();
     let fs = w.fs();
     let (results, renamed) = tokio::join!(
         fs.upload_pending(),
@@ -671,6 +674,7 @@ async fn writes_made_while_a_new_file_uploads_stay_shown_and_follow_it() {
         w.drive.content(uploaded.id.as_str()).as_deref(),
         Some("one two")
     );
+    w.fs().release(file.attr.id).unwrap();
     assert_eq!(w.staging.count(), 0);
 }
 
@@ -680,6 +684,8 @@ async fn saving_over_a_file_while_the_new_content_uploads_updates_that_file() {
     let docs = w.docs().await;
     let temp = w.fs().create(docs, "draft").await.unwrap();
     w.fs().write(temp.attr.id, 0, b"new version").unwrap();
+
+    w.fs().release(temp.attr.id).unwrap();
 
     // Its upload as a new file starts, then it is renamed over a.txt.
     let fs = w.fs();
@@ -715,6 +721,7 @@ async fn saving_over_a_file_whose_edit_uploads_keeps_the_last_save() {
     let (flushed, saved) = tokio::join!(fs.flush(a), async {
         let temp = fs.create(docs, "draft").await?;
         fs.write(temp.attr.id, 0, b"second")?;
+        fs.release(temp.attr.id)?;
         fs.rename(docs, "draft", docs, "a.txt").await
     });
     flushed.unwrap();
@@ -728,6 +735,181 @@ async fn saving_over_a_file_whose_edit_uploads_keeps_the_last_save() {
         "its own upload taken for someone else's change"
     );
     assert_eq!(w.staging.count(), 0);
+}
+
+// --- Files open for writing when an upload ends ---------------------------------
+
+#[tokio::test]
+async fn an_open_file_can_be_written_after_it_was_uploaded() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"first").unwrap();
+    // By the background task, in a pause between writes.
+    let results = w.fs().upload_pending().await;
+    assert!(matches!(results.as_slice(), [(_, Ok(_))]), "{results:?}");
+
+    w.fs().write(a, 5, b"second").unwrap();
+    assert_eq!(w.read_all(a).await, "firstsecond");
+    // `fsync`, then more.
+    w.fs().flush(a).await.unwrap();
+    w.fs().write(a, 11, b"third").unwrap();
+    w.fs().flush(a).await.unwrap();
+    w.fs().release(a).unwrap();
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("firstsecondthird"));
+    assert!(w.drive.find("docs", "a (conflict).txt").is_none());
+    assert_eq!(w.staging.count(), 0);
+    assert_eq!(w.read_all(a).await, "firstsecondthird");
+    assert_eq!(w.drive.range_calls.load(Ordering::Relaxed), 0, "cached");
+}
+
+#[tokio::test]
+async fn a_new_file_open_while_uploaded_keeps_its_node_and_can_be_written() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let file = w.fs().create(docs, "new.txt").await.unwrap().attr.id;
+    w.fs().write(file, 0, b"first").unwrap();
+    w.fs().upload_pending().await;
+
+    w.state.table().invalidate(docs);
+    let listed = w.fs().list(docs).await.unwrap();
+    let mut listed = names(&listed);
+    listed.sort_unstable();
+    assert_eq!(listed, ["Budget.html", "a.txt", "new.txt"]);
+    assert_eq!(
+        w.node("new.txt").await,
+        file,
+        "the program has this one open"
+    );
+    w.fs().write(file, 5, b"second").unwrap();
+    w.fs().flush(file).await.unwrap();
+    w.fs().release(file).unwrap();
+
+    let uploaded = w.drive.find("docs", "new.txt").unwrap();
+    assert_eq!(
+        w.drive.content(uploaded.id.as_str()).as_deref(),
+        Some("firstsecond")
+    );
+    assert_eq!(w.staging.count(), 0);
+    assert_eq!(w.node("new.txt").await, file);
+    assert_eq!(w.read_all(file).await, "firstsecond");
+}
+
+#[tokio::test]
+async fn a_file_stays_writable_until_its_last_writer_closes_it() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().open_write(a, false).await.unwrap();
+    w.fs().write(a, 0, b"one").unwrap();
+    w.fs().flush(a).await.unwrap();
+    w.fs().release(a).unwrap();
+
+    w.fs().write(a, 3, b"two").unwrap();
+    w.fs().flush(a).await.unwrap();
+    w.fs().release(a).unwrap();
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("onetwo"));
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn an_upload_that_ends_after_the_file_was_closed_unstages_it() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"text").unwrap();
+    w.drive.next_upload_lag.store(3, Ordering::Relaxed);
+
+    let fs = w.fs();
+    let (flushed, released) = tokio::join!(fs.flush(a), async { fs.release(a) });
+    flushed.unwrap();
+    released.unwrap();
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("text"));
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn a_file_opened_for_writing_but_not_written_is_not_uploaded() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, false).await.unwrap();
+    w.fs().flush(a).await.unwrap();
+    w.fs().release(a).unwrap();
+
+    assert!(w.fs().upload_pending().await.is_empty());
+    assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 0);
+    assert_eq!(w.staging.count(), 0, "left staged forever");
+    assert_eq!(w.read_all(a).await, "0123456789abcdefghij");
+}
+
+#[tokio::test]
+async fn a_conflict_in_a_file_still_open_goes_on_in_the_same_copy() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"mine").unwrap();
+    w.drive.set_content("a", "theirs");
+
+    let outcome = w.fs().flush(a).await.unwrap().unwrap();
+    assert_eq!(outcome.conflict_copy.as_deref(), Some("a (conflict).txt"));
+    w.fs().write(a, 4, b" too").unwrap();
+    let listed = w.fs().list(docs).await.unwrap();
+    assert_eq!(names(&listed), ["a.txt", "a (conflict).txt", "Budget.html"]);
+    assert_eq!(w.read_all(w.node("a.txt").await).await, "theirs");
+    assert_eq!(w.node("a (conflict).txt").await, a);
+    w.fs().flush(a).await.unwrap();
+    w.fs().release(a).unwrap();
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("theirs"));
+    let copy = w.drive.find("docs", "a (conflict).txt").unwrap();
+    assert_eq!(
+        w.drive.content(copy.id.as_str()).as_deref(),
+        Some("mine too")
+    );
+    assert!(
+        w.drive
+            .find("docs", "a (conflict) (conflict).txt")
+            .is_none()
+    );
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn open_files_wait_for_a_pause_to_upload_in_the_background() {
+    let mut w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.state.config.new_file_quiet = Duration::from_secs(60);
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"half").unwrap();
+    assert!(w.fs().upload_pending().await.is_empty());
+
+    w.fs().release(a).unwrap();
+    assert_eq!(w.fs().upload_pending().await.len(), 1);
+    assert_eq!(w.drive.content("a").as_deref(), Some("half"));
+}
+
+#[tokio::test]
+async fn a_file_left_open_when_the_mount_ends_is_not_uploaded_again() {
+    let mut w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"saved").unwrap();
+    w.fs().flush(a).await.unwrap();
+    assert_eq!(w.staging.count(), 1);
+
+    // Changed elsewhere before the next mount.
+    w.drive.set_content("a", "newer");
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.fs().recover().unwrap(), 0);
+    w.fs().upload_pending().await;
+
+    assert_eq!(w.staging.count(), 0);
+    assert_eq!(w.drive.content("a").as_deref(), Some("newer"));
+    assert!(w.drive.find("docs", "a (conflict).txt").is_none());
 }
 
 // --- Desktop trash -------------------------------------------------------------
