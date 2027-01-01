@@ -393,6 +393,20 @@ async fn failed_uploads_are_kept_and_retried_after_a_restart() {
 }
 
 #[tokio::test]
+async fn files_never_uploaded_are_shown_after_a_restart_but_not_counted() {
+    let mut w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let file = w.fs().create(docs, "desktop.ini").await.unwrap().attr.id;
+    w.fs().write(file, 0, b"icon").unwrap();
+    w.fs().release(file).unwrap();
+
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.fs().recover().unwrap(), 0);
+    assert_eq!(w.read_all(w.node("desktop.ini").await).await, "icon");
+    assert!(w.fs().upload_pending().await.is_empty());
+}
+
+#[tokio::test]
 async fn deleting_moves_to_the_trash() {
     let w = world(Duration::from_secs(60));
     let docs = w.docs().await;

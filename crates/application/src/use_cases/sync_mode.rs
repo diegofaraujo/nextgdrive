@@ -81,7 +81,11 @@ where
                 settings.selections.remove(&account.id);
             }
             SyncMode::Mirror => {
-                let pending = self.staging.list().map_err(AppError::Storage)?.len();
+                // Files never uploaded (e.g. `desktop.ini`) would block this
+                // forever. They stay staged, and show again if the account
+                // is streamed again.
+                let staged = self.staging.list().map_err(AppError::Storage)?;
+                let pending = staged.iter().filter(|f| f.is_uploaded()).count();
                 if pending > 0 {
                     return Err(AppError::PendingUploads(pending));
                 }
@@ -275,6 +279,27 @@ mod tests {
         w.staging.remove("k").unwrap();
         w.switch(SyncMode::Mirror).unwrap();
         assert_eq!(w.settings.load().unwrap().mode(&w.ana.id), SyncMode::Mirror);
+    }
+
+    #[tokio::test]
+    async fn files_never_uploaded_do_not_block_mirroring_and_are_kept() {
+        let w = mirrored().await;
+        w.switch(SyncMode::Stream).unwrap();
+        w.staging
+            .create(&StagedFile {
+                key: "k".into(),
+                name: "desktop.ini".into(),
+                target: StagedTarget::New {
+                    parent: DriveItemId::new("docs"),
+                },
+                modified: std::time::SystemTime::UNIX_EPOCH,
+            })
+            .unwrap();
+
+        w.switch(SyncMode::Mirror).unwrap();
+
+        assert_eq!(w.settings.load().unwrap().mode(&w.ana.id), SyncMode::Mirror);
+        assert_eq!(w.staging.count(), 1);
     }
 
     #[tokio::test]
