@@ -34,7 +34,7 @@ use crate::ports::{
 use crate::{AppError, TokenProvider};
 
 pub use index::{IndexUpdate, IndexedDrive, REBUILD_INTERVAL, UpdateIndex};
-pub use write::UploadOutcome;
+pub use write::{Flushed, UploadOutcome};
 
 /// Identifies a node for the lifetime of a mount (the FUSE inode number).
 pub type NodeId = u64;

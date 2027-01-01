@@ -356,7 +356,9 @@ async fn changed_in_drive_while_editing_becomes_a_conflict_copy() {
     w.fs().write(a, 0, b"mine").unwrap();
     w.drive.set_content("a", "theirs");
 
-    let outcome = w.fs().flush(a).await.unwrap().unwrap();
+    let Flushed::Uploaded(outcome) = w.fs().flush(a).await.unwrap() else {
+        panic!("not uploaded");
+    };
 
     assert_eq!(outcome.conflict_copy.as_deref(), Some("a (conflict).txt"));
     assert_eq!(w.drive.content("a").as_deref(), Some("theirs"));
@@ -854,7 +856,9 @@ async fn a_conflict_in_a_file_still_open_goes_on_in_the_same_copy() {
     w.fs().write(a, 0, b"mine").unwrap();
     w.drive.set_content("a", "theirs");
 
-    let outcome = w.fs().flush(a).await.unwrap().unwrap();
+    let Flushed::Uploaded(outcome) = w.fs().flush(a).await.unwrap() else {
+        panic!("not uploaded");
+    };
     assert_eq!(outcome.conflict_copy.as_deref(), Some("a (conflict).txt"));
     w.fs().write(a, 4, b" too").unwrap();
     let listed = w.fs().list(docs).await.unwrap();
@@ -910,6 +914,75 @@ async fn a_file_left_open_when_the_mount_ends_is_not_uploaded_again() {
     assert_eq!(w.staging.count(), 0);
     assert_eq!(w.drive.content("a").as_deref(), Some("newer"));
     assert!(w.drive.find("docs", "a (conflict).txt").is_none());
+}
+
+// --- Editing without internet ---------------------------------------------------
+
+#[tokio::test]
+async fn cached_files_can_be_edited_offline_and_upload_later() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.read_all(a).await;
+    w.drive.offline.store(true, Ordering::Relaxed);
+
+    w.fs().open_write(a, false).await.unwrap();
+    w.fs().write(a, 0, b"XYZ").unwrap();
+    // The program must not be told its save failed: the edit is kept.
+    let flushed = w.fs().flush(a).await.unwrap();
+    assert!(matches!(&flushed, Flushed::Postponed { name, .. } if name == "a.txt"));
+    w.fs().release(a).unwrap();
+    assert_eq!(w.read_all(a).await, "XYZ3456789abcdefghij");
+    assert_eq!(w.staging.count(), 1);
+
+    w.drive.offline.store(false, Ordering::Relaxed);
+    w.fs().upload_pending().await;
+    assert_eq!(
+        w.drive.content("a").as_deref(),
+        Some("XYZ3456789abcdefghij")
+    );
+    assert_eq!(w.staging.count(), 0);
+}
+
+#[tokio::test]
+async fn a_file_edited_offline_and_changed_in_drive_keeps_both() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.read_all(a).await;
+    w.drive.offline.store(true, Ordering::Relaxed);
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"mine").unwrap();
+    w.fs().flush(a).await.unwrap();
+    w.fs().release(a).unwrap();
+
+    w.drive.set_content("a", "theirs");
+    w.drive.offline.store(false, Ordering::Relaxed);
+    w.fs().upload_pending().await;
+
+    assert_eq!(w.drive.content("a").as_deref(), Some("theirs"));
+    let copy = w.drive.find("docs", "a (conflict).txt").unwrap();
+    assert_eq!(w.drive.content(copy.id.as_str()).as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn opening_a_file_that_cannot_be_read_in_full_leaves_nothing_to_upload() {
+    let mut w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    // Only its first 16 bytes (of 20) are in the cache.
+    w.fs().read(a, 0, 16).await.unwrap();
+    w.drive.offline.store(true, Ordering::Relaxed);
+    assert!(w.fs().open_write(a, false).await.is_err());
+
+    w.drive.offline.store(false, Ordering::Relaxed);
+    w.state = StreamState::new(w.state.config);
+    w.fs().recover().unwrap();
+    w.fs().upload_pending().await;
+
+    assert_eq!(
+        w.drive.content("a").as_deref(),
+        Some("0123456789abcdefghij"),
+        "cut short by what had been copied for editing"
+    );
+    assert_eq!(w.staging.count(), 0);
 }
 
 // --- Desktop trash -------------------------------------------------------------

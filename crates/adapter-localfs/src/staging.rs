@@ -120,9 +120,14 @@ fn load_meta(path: &Path) -> io::Result<StagedFile> {
 
 impl StagingArea for DiskStaging {
     fn create(&self, file: &StagedFile) -> Result<(), PortError> {
-        let path = self.path(&file.key, "data");
-        File::create(&path).map_err(|e| error(&path, e))?;
+        self.begin(&file.key)?;
         self.save_meta(file)
+    }
+
+    fn begin(&self, key: &str) -> Result<(), PortError> {
+        let path = self.path(key, "data");
+        File::create(&path).map_err(|e| error(&path, e))?;
+        Ok(())
     }
 
     fn update(&self, file: &StagedFile) -> Result<(), PortError> {
@@ -218,6 +223,19 @@ mod tests {
         reopened.remove("k1").unwrap();
         assert!(reopened.list().unwrap().is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn content_is_not_listed_until_described() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = DiskStaging::open(dir.path()).unwrap();
+        staging.begin("k1").unwrap();
+        staging.write_at("k1", 0, b"part").unwrap();
+        assert!(staging.list().unwrap().is_empty());
+
+        staging.update(&file("k1")).unwrap();
+        assert_eq!(staging.list().unwrap(), [file("k1")]);
+        assert_eq!(staging.read_at("k1", 0, 100).unwrap(), b"part");
     }
 
     #[test]

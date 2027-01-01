@@ -33,7 +33,12 @@ pub trait StagingArea: Sync {
     /// Starts an empty staged file.
     fn create(&self, file: &StagedFile) -> Result<(), PortError>;
 
-    /// Saves changed details (name, target) of a staged file.
+    /// Starts an empty content that is not a staged file yet: `list` leaves
+    /// it out until `update` describes it. For content copied here before it
+    /// is edited, which must never be uploaded if only part of it arrived.
+    fn begin(&self, key: &str) -> Result<(), PortError>;
+
+    /// Saves the details (name, target) of a staged file.
     fn update(&self, file: &StagedFile) -> Result<(), PortError>;
 
     /// Everything staged, e.g. left from before a restart.

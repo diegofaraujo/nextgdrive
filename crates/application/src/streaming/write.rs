@@ -38,6 +38,19 @@ pub struct UploadOutcome {
     pub conflict_copy: Option<String>,
 }
 
+/// What closing (or syncing) a file did.
+#[derive(Debug)]
+pub enum Flushed {
+    /// Nothing to upload, or not yet (see `new_file_quiet`).
+    Nothing,
+    Uploaded(UploadOutcome),
+    /// Uploading failed: the edit is kept here and retried later.
+    Postponed {
+        name: String,
+        error: AppError,
+    },
+}
+
 /// Reads a staged file for uploading.
 struct StagedReader<'a, G> {
     staging: &'a G,
@@ -281,46 +294,38 @@ where
                 Ok(())
             }
             Content::File { id, size, version } => {
-                let token = self.tokens.access_token(self.account).await?;
-                let item = self
-                    .drive
-                    .item(&token, &id)
-                    .await
-                    .map_err(AppError::Drive)?;
-                let file = StagedFile {
-                    key: self.new_key(),
-                    name: item.name,
-                    target: StagedTarget::Existing {
-                        id: id.clone(),
-                        base_version: version.clone(),
-                    },
-                    modified: item.modified,
-                };
-                self.staging.create(&file).map_err(AppError::Storage)?;
-                let len = if truncate { 0 } else { size };
-                if !truncate {
-                    // Copied in large pieces, through the block cache.
-                    let piece =
-                        self.state.config.block_size * self.state.config.readahead_blocks.max(1);
-                    let mut offset = 0;
-                    while offset < size {
-                        let end = (offset + piece).min(size);
-                        let data = self
-                            .read_range(
-                                &id,
-                                &version,
-                                size,
-                                offset,
-                                end,
-                                self.state.config.readahead_blocks,
-                            )
-                            .await?;
-                        self.staging
-                            .write_at(&file.key, offset, &data)
-                            .map_err(AppError::Storage)?;
-                        offset = end;
+                // Nothing is asked of Drive, so cached files can be edited
+                // offline: whether the file changed there is checked when
+                // uploading.
+                let file = {
+                    let key = self.new_key();
+                    let table = self.state.table();
+                    let node_info = table.nodes.get(&node);
+                    StagedFile {
+                        key,
+                        // Only to tell the user about it: uploads name what
+                        // they create after the file in Drive.
+                        name: table
+                            .shown
+                            .get(&node)
+                            .cloned()
+                            .unwrap_or_else(|| id.to_string()),
+                        target: StagedTarget::Existing {
+                            id: id.clone(),
+                            base_version: version.clone(),
+                        },
+                        modified: node_info.map_or_else(SystemTime::now, |n| n.modified),
                     }
+                };
+                let len = if truncate { 0 } else { size };
+                // Described only once its content is all here: a part of it,
+                // left by a failure or a crash, would be taken for an edit
+                // and cut the file short in Drive.
+                if let Err(e) = self.copy_to_staging(&file.key, &id, &version, len).await {
+                    let _ = self.staging.remove(&file.key);
+                    return Err(e.into());
                 }
+                self.staging.update(&file).map_err(AppError::Storage)?;
                 let mut table = self.state.table();
                 table.staged_by_drive.insert(id, file.key.clone());
                 let saved = table.nodes.get(&node).cloned();
@@ -344,6 +349,32 @@ where
             Content::Shortcut { .. } => Err(StreamError::NotPermitted),
             _ => Err(StreamError::IsDir),
         }
+    }
+
+    /// Starts a staged content with the first `len` bytes of a Drive file,
+    /// copied in large pieces through the block cache.
+    async fn copy_to_staging(
+        &self,
+        key: &str,
+        id: &DriveItemId,
+        version: &str,
+        len: u64,
+    ) -> Result<(), AppError> {
+        self.staging.begin(key).map_err(AppError::Storage)?;
+        let ahead = self.state.config.readahead_blocks;
+        let piece = self.state.config.block_size * ahead.max(1);
+        let mut offset = 0;
+        while offset < len {
+            let end = (offset + piece).min(len);
+            let data = self
+                .read_range(id, version, len, offset, end, ahead)
+                .await?;
+            self.staging
+                .write_at(key, offset, &data)
+                .map_err(AppError::Storage)?;
+            offset = end;
+        }
+        Ok(())
     }
 
     /// Writes into a file opened with [`open_write`](Self::open_write).
@@ -377,20 +408,28 @@ where
     }
 
     /// Called when a program closes or syncs the file: uploads edits of
-    /// existing files.
-    pub async fn flush(&self, node: NodeId) -> Result<Option<UploadOutcome>, StreamError> {
+    /// existing files. Failing to (e.g. offline) is not the program's
+    /// failure to save: the content is safe here, and is uploaded later.
+    pub async fn flush(&self, node: NodeId) -> Result<Flushed, StreamError> {
         let Ok(key) = self.staged_key(node) else {
-            return Ok(None);
+            return Ok(Flushed::Nothing);
         };
         // New files wait for `upload_pending` (see `new_file_quiet`).
-        let edit =
-            self.state.table().staged.get(&key).is_some_and(|s| {
-                s.dirty() && matches!(s.file.target, StagedTarget::Existing { .. })
-            });
-        if !edit {
-            return Ok(None);
+        let edited = self
+            .state
+            .table()
+            .staged
+            .get(&key)
+            .filter(|s| s.dirty() && matches!(s.file.target, StagedTarget::Existing { .. }))
+            .map(|s| s.file.name.clone());
+        let Some(name) = edited else {
+            return Ok(Flushed::Nothing);
+        };
+        match self.upload(&key).await {
+            Ok(outcome) => Ok(Flushed::Uploaded(outcome)),
+            Err(e @ AppError::Storage(_)) => Err(e.into()),
+            Err(error) => Ok(Flushed::Postponed { name, error }),
         }
-        Ok(Some(self.upload(&key).await?))
     }
 
     pub async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
@@ -768,7 +807,7 @@ where
                         .first()
                         .cloned()
                         .ok_or_else(|| AppError::Drive(PortError::new("file has no folder")))?;
-                    let name = conflict_copy_name(&file.name, &self.conflict_label);
+                    let name = conflict_copy_name(&current.name, &self.conflict_label);
                     (Some((parent, name)), None, Some(current))
                 }
             }
