@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-fuser = "0.18"
+fuser = "0.23"
 nextgdrive-application = { path = "../application" }
 nextgdrive-domain = { path = "../domain" }
 rustix = { version = "1.1", features = ["fs", "net", "std"] }
