@@ -59,11 +59,12 @@ pub struct Notice {
 }
 
 /// Where background sync reports to. Each problem is notified once, until
-/// the account syncs fine again.
+/// the account syncs fine again (or the file is uploaded).
 struct Reporter {
     log: LogSink,
     notify: NoticeSink,
-    last_problem: Mutex<std::collections::HashMap<String, String>>,
+    /// Per account, the last body notified under each title.
+    last_problem: Mutex<HashMap<String, HashMap<String, String>>>,
 }
 
 /// Handle to the running background sync. Dropping it stops the sync.
@@ -549,12 +550,19 @@ fn stream_events(reporter: Arc<Reporter>, i18n: Localizer) -> crate::stream::Eve
             (reporter.log)(format!("{account}: {name}: {message}"));
             reporter.problem(Notice {
                 kind: NoticeKind::Problem,
-                title: i18n.tr_args("notify-upload-failed-title", [("name", name.into())]),
+                title: upload_failed_title(&i18n, name),
                 body: message,
                 account,
             });
         }
+        StreamEvent::Uploaded { account, name } => {
+            reporter.solved(&account, &upload_failed_title(&i18n, name));
+        }
     })
+}
+
+fn upload_failed_title(i18n: &Localizer, name: String) -> String {
+    i18n.tr_args("notify-upload-failed-title", [("name", name.into())])
 }
 
 /// Waits until local changes stop for a moment, so that saving a file (often
@@ -668,13 +676,23 @@ impl Reporter {
         let Ok(mut last) = self.last_problem.lock() else {
             return false;
         };
-        if last.get(&notice.account) == Some(&notice.body) {
+        let told = last.entry(notice.account.clone()).or_default();
+        if told.get(&notice.title) == Some(&notice.body) {
             return false;
         }
-        last.insert(notice.account.clone(), notice.body.clone());
+        told.insert(notice.title.clone(), notice.body.clone());
         drop(last);
         self.notice(notice);
         true
+    }
+
+    /// One problem of the account is over: told again if it comes back.
+    fn solved(&self, email: &str, title: &str) {
+        if let Ok(mut last) = self.last_problem.lock()
+            && let Some(told) = last.get_mut(email)
+        {
+            told.remove(title);
+        }
     }
 
     fn recovered(&self, email: &str) {
@@ -785,6 +803,41 @@ mod tests {
             *sent.lock().unwrap(),
             ["offline", "token expired", "offline"]
         );
+    }
+
+    #[test]
+    fn each_file_not_uploaded_is_notified_once_per_outage() {
+        use crate::stream::StreamEvent;
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let titles = sent.clone();
+        let reporter = Arc::new(Reporter {
+            log: Box::new(|_| {}),
+            notify: Box::new(move |n| titles.lock().unwrap().push(n.title)),
+            last_problem: Mutex::default(),
+        });
+        let events = stream_events(reporter, Localizer::new("en-US"));
+        let account = || "ana@x.com".to_owned();
+        let failed = |name: &str| {
+            events(StreamEvent::UploadFailed {
+                account: account(),
+                name: name.into(),
+                message: "offline".into(),
+            });
+        };
+        failed("a.txt");
+        failed("b.txt");
+        failed("a.txt"); // Retried.
+        failed("b.txt");
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        events(StreamEvent::Uploaded {
+            account: account(),
+            name: "a.txt".into(),
+        });
+        failed("b.txt");
+        failed("a.txt"); // Offline again.
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[2].contains("a.txt"));
     }
 
     #[test]

@@ -297,7 +297,7 @@ fn clear_cache(
         move |result| {
             let message = result.unwrap_or_else(|message| message);
             match dialog.upgrade() {
-                Some(dialog) => dialog.add_toast(adw::Toast::new(&message)),
+                Some(dialog) => dialog.add_toast(crate::ctx::toast(&message)),
                 None => ctx.toast(&message),
             }
             if let Some(usage) = usage.upgrade() {

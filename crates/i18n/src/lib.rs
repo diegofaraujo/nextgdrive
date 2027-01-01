@@ -83,6 +83,7 @@ impl Localizer {
         let details =
             |id, e: &dyn std::fmt::Display| self.tr_args(id, [("details", e.to_string().into())]);
         match error {
+            e if e.is_offline() => self.tr("error-offline"),
             AppError::AccountNotFound(email) => self.tr_args(
                 "error-account-not-found",
                 [("email", email.to_string().into())],
@@ -274,6 +275,18 @@ mod tests {
             pt.tr_args("error-account-not-found", [("email", "ana@x.com".into())]),
             "Nenhuma conta com o e-mail ana@x.com."
         );
+    }
+
+    #[test]
+    fn being_offline_is_told_without_technical_details() {
+        use nextgdrive_application::ports::PortError;
+        let pt = Localizer::new("pt-BR");
+        let offline = || PortError::unreachable("error sending request");
+        for error in [AppError::Drive(offline()), AppError::Auth(offline())] {
+            assert_eq!(pt.app_error(&error), pt.tr("error-offline"));
+        }
+        let refused = pt.app_error(&AppError::Drive(PortError::new("HTTP 403: no")));
+        assert!(refused.contains("HTTP 403: no"), "{refused}");
     }
 
     #[test]

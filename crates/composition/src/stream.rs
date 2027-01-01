@@ -42,6 +42,11 @@ pub enum StreamEvent {
         name: String,
         message: String,
     },
+    /// In Drive now, maybe after failing before.
+    Uploaded {
+        account: String,
+        name: String,
+    },
 }
 
 pub type EventSink = Box<dyn Fn(StreamEvent) + Send + Sync>;
@@ -89,7 +94,11 @@ impl AccountStream {
         )
     }
 
-    fn log_outcome(&self, outcome: &UploadOutcome) {
+    fn uploaded(&self, name: String, outcome: &UploadOutcome) {
+        (self.events)(StreamEvent::Uploaded {
+            account: self.account.email.to_string(),
+            name,
+        });
         if let Some(copy) = &outcome.conflict_copy {
             (self.events)(StreamEvent::ConflictCopy {
                 account: self.account.email.to_string(),
@@ -102,7 +111,11 @@ impl AccountStream {
         (self.events)(StreamEvent::UploadFailed {
             account: self.account.email.to_string(),
             name,
-            message: self.i18n.app_error(error),
+            message: if error.is_offline() {
+                self.i18n.tr("notify-upload-offline")
+            } else {
+                self.i18n.app_error(error)
+            },
         });
     }
 
@@ -146,7 +159,7 @@ impl AccountStream {
     async fn retry_uploads(&self) {
         for (name, result) in self.fs().upload_pending().await {
             match result {
-                Ok(outcome) => self.log_outcome(&outcome),
+                Ok(outcome) => self.uploaded(name, &outcome),
                 Err(e) => self.upload_failed(name, &e),
             }
         }
@@ -193,7 +206,7 @@ impl StreamBackend for AccountStream {
     async fn flush(&self, id: NodeId) -> Result<(), StreamError> {
         match self.fs().flush(id).await? {
             Flushed::Nothing => {}
-            Flushed::Uploaded(outcome) => self.log_outcome(&outcome),
+            Flushed::Uploaded { name, outcome } => self.uploaded(name, &outcome),
             Flushed::Postponed { name, error } => self.upload_failed(name, &error),
         }
         Ok(())

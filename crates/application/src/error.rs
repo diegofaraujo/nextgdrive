@@ -39,3 +39,11 @@ pub enum AppError {
     #[error("Google Drive: {0}")]
     Drive(#[source] PortError),
 }
+
+impl AppError {
+    /// Google could not be reached (e.g. no internet), so trying again later
+    /// may work.
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Self::Auth(e) | Self::Drive(e) if e.is_unreachable())
+    }
+}

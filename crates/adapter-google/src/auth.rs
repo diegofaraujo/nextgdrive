@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
-use crate::ClientConfig;
+use crate::{ClientConfig, network_error};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -114,7 +114,7 @@ impl Authenticator for GoogleAuthenticator {
             .set_pkce_verifier(pending.verifier)
             .request_async(&self.http)
             .await
-            .map_err(|e| PortError::new(format!("token exchange failed: {e}")))?;
+            .map_err(|e| token_error("token exchange failed", e))?;
         let refresh = response
             .refresh_token()
             .ok_or_else(|| PortError::new("Google did not return a refresh token"))?;
@@ -130,12 +130,24 @@ impl Authenticator for GoogleAuthenticator {
             .exchange_refresh_token(&oauth2::RefreshToken::new(token.secret().to_owned()))
             .request_async(&self.http)
             .await
-            .map_err(|e| PortError::new(format!("token refresh failed: {e}")))?;
+            .map_err(|e| token_error("token refresh failed", e))?;
         Ok(AccessGrant {
             token: AccessToken::new(response.access_token().secret()),
             // Google access tokens last one hour; it always sends `expires_in`.
             expires_in: response.expires_in().unwrap_or(DEFAULT_TOKEN_LIFETIME),
         })
+    }
+}
+
+type TokenError =
+    oauth2::basic::BasicRequestTokenError<oauth2::HttpClientError<oauth2::reqwest::Error>>;
+
+fn token_error(what: &str, error: TokenError) -> PortError {
+    match error {
+        oauth2::RequestTokenError::Request(oauth2::HttpClientError::Reqwest(e)) => {
+            network_error(*e)
+        }
+        e => PortError::new(format!("{what}: {e}")),
     }
 }
 
@@ -227,6 +239,29 @@ mod tests {
         assert!(parse_redirect("state=evil&code=x", "abc").is_err());
         assert!(parse_redirect("error=access_denied&state=abc", "abc").is_err());
         assert!(parse_redirect("state=abc", "abc").is_err());
+    }
+
+    #[tokio::test]
+    async fn refreshing_without_internet_is_told_apart() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut auth = GoogleAuthenticator::new(
+            ClientConfig {
+                client_id: "id".into(),
+                client_secret: "secret".into(),
+            },
+            oauth2::reqwest::Client::new(),
+            CallbackPage {
+                success: String::new(),
+                failure: String::new(),
+            },
+        );
+        let token_url = TokenUrl::new(format!("http://127.0.0.1:{port}/token")).unwrap();
+        auth.client = auth.client.set_token_uri(token_url);
+        let error = auth.refresh(&RefreshToken::new("r")).await.err().unwrap();
+        assert!(error.is_unreachable(), "{error}");
     }
 
     #[test]

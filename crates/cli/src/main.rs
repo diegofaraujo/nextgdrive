@@ -563,6 +563,7 @@ async fn stream(i18n: &Localizer, email: &str, mountpoint: &std::path::Path) -> 
         StreamEvent::Log(line) => eprintln!("{line}"),
         StreamEvent::ConflictCopy { name, .. } => eprintln!("{name}"),
         StreamEvent::UploadFailed { name, message, .. } => eprintln!("{name}: {message}"),
+        StreamEvent::Uploaded { .. } => {}
     });
     let mount = nextgdrive_composition::stream::mount(
         services,

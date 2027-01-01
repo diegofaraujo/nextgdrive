@@ -356,7 +356,7 @@ async fn changed_in_drive_while_editing_becomes_a_conflict_copy() {
     w.fs().write(a, 0, b"mine").unwrap();
     w.drive.set_content("a", "theirs");
 
-    let Flushed::Uploaded(outcome) = w.fs().flush(a).await.unwrap() else {
+    let Flushed::Uploaded { outcome, .. } = w.fs().flush(a).await.unwrap() else {
         panic!("not uploaded");
     };
 
@@ -870,7 +870,7 @@ async fn a_conflict_in_a_file_still_open_goes_on_in_the_same_copy() {
     w.fs().write(a, 0, b"mine").unwrap();
     w.drive.set_content("a", "theirs");
 
-    let Flushed::Uploaded(outcome) = w.fs().flush(a).await.unwrap() else {
+    let Flushed::Uploaded { outcome, .. } = w.fs().flush(a).await.unwrap() else {
         panic!("not uploaded");
     };
     assert_eq!(outcome.conflict_copy.as_deref(), Some("a (conflict).txt"));
