@@ -43,12 +43,12 @@ pub struct UploadOutcome {
 pub enum Flushed {
     /// Nothing to upload, or not yet (see `new_file_quiet`).
     Nothing,
-    Uploaded(UploadOutcome),
-    /// Uploading failed: the edit is kept here and retried later.
-    Postponed {
+    Uploaded {
         name: String,
-        error: AppError,
+        outcome: UploadOutcome,
     },
+    /// Uploading failed: the edit is kept here and retried later.
+    Postponed { name: String, error: AppError },
 }
 
 /// Reads a staged file for uploading.
@@ -427,7 +427,7 @@ where
             return Ok(Flushed::Nothing);
         };
         match self.upload(&key).await {
-            Ok(outcome) => Ok(Flushed::Uploaded(outcome)),
+            Ok(outcome) => Ok(Flushed::Uploaded { name, outcome }),
             Err(e @ AppError::Storage(_)) => Err(e.into()),
             Err(error) => Ok(Flushed::Postponed { name, error }),
         }

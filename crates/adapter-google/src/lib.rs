@@ -16,3 +16,15 @@ pub fn http_client() -> oauth2::reqwest::Client {
         .build()
         .expect("TLS backend is available")
 }
+
+/// A request that got no (complete) answer. The URL is left out: it says
+/// nothing to the user.
+fn network_error(error: oauth2::reqwest::Error) -> nextgdrive_application::ports::PortError {
+    use nextgdrive_application::ports::PortError;
+    let error = error.without_url();
+    if error.is_builder() || error.is_redirect() {
+        PortError::new(error)
+    } else {
+        PortError::unreachable(error)
+    }
+}

@@ -11,6 +11,7 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 ### Changed
 
 - Streaming mode: a file that a program keeps open and goes on writing is uploaded in the background once it has been unchanged for 2 seconds, instead of every 2 seconds while being written.
+- Without internet, messages and notifications say so in plain words, and that a file saved meanwhile will be uploaded later, instead of showing the technical error with the address of the request.
 
 ### Fixed
 
@@ -19,6 +20,8 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 - Streaming mode: a file available offline (or otherwise in the cache) could be read but not opened for editing without internet. It can now be edited, the edit is uploaded when the connection is back, and saving no longer reports an error to the program when only the upload failed. Reported in #55.
 - Streaming mode: if the connection dropped, or the app was killed, while a file was being fetched to be edited, the part already fetched could be uploaded as a new version at the next start, cutting the file short in Drive.
 - Streaming mode: a file opened for writing and closed without changes stayed in the list of files to upload, which kept its later versions in Drive from showing and the account from switching to mirror mode.
+- Streaming mode: a file that could not be uploaded again, after having been uploaded meanwhile, was not always notified.
+- Long messages at the bottom of the window were cut short. They now take as many lines as they need.
 
 ## [1.0.3] - 2026-12-19
 

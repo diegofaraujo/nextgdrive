@@ -13,6 +13,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
+use crate::network_error;
+
 const API: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 /// Resumable uploads send content in pieces; Drive wants multiples of 256 KiB.
@@ -49,9 +51,9 @@ impl GoogleDrive {
             .bearer_auth(token.secret())
             .send()
             .await
-            .map_err(PortError::new)?;
+            .map_err(network_error)?;
         let response = check_status(response).await?;
-        let body = response.bytes().await.map_err(PortError::new)?;
+        let body = response.bytes().await.map_err(network_error)?;
         serde_json::from_slice(&body).map_err(PortError::new)
     }
 
@@ -73,9 +75,9 @@ impl GoogleDrive {
             .body(serde_json::to_vec(body).map_err(PortError::new)?)
             .send()
             .await
-            .map_err(PortError::new)?;
+            .map_err(network_error)?;
         let response = check_status(response).await?;
-        let bytes = response.bytes().await.map_err(PortError::new)?;
+        let bytes = response.bytes().await.map_err(network_error)?;
         serde_json::from_slice(&bytes).map_err(PortError::new)
     }
 
@@ -104,14 +106,14 @@ impl GoogleDrive {
                 .body(buf[..read].to_vec())
                 .send()
                 .await
-                .map_err(PortError::new)?;
+                .map_err(network_error)?;
             sent += read as u64;
             if response.status() == StatusCode::PERMANENT_REDIRECT {
                 // "Resume incomplete": Drive wants the next piece.
                 continue;
             }
             let response = check_status(response).await?;
-            let bytes = response.bytes().await.map_err(PortError::new)?;
+            let bytes = response.bytes().await.map_err(network_error)?;
             return serde_json::from_slice(&bytes).map_err(PortError::new);
         }
     }
@@ -152,7 +154,7 @@ async fn check_status(
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.bytes().await.map_err(PortError::new)?;
+    let body = response.bytes().await.map_err(network_error)?;
     let message = serde_json::from_slice::<ApiError>(&body)
         .map(|e| e.error.message)
         .unwrap_or_else(|_| String::from_utf8_lossy(&body).into_owned());
@@ -561,7 +563,7 @@ impl DriveService for GoogleDrive {
             .body(serde_json::to_vec(&metadata).map_err(PortError::new)?)
             .send()
             .await
-            .map_err(PortError::new)?;
+            .map_err(network_error)?;
         let response = check_status(response).await?;
         let session = response
             .headers()
@@ -636,7 +638,7 @@ impl DriveService for GoogleDrive {
             )
             .send()
             .await
-            .map_err(PortError::new)?;
+            .map_err(network_error)?;
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(Vec::new()); // Starts past the end.
         }
@@ -645,7 +647,7 @@ impl DriveService for GoogleDrive {
             .await?
             .bytes()
             .await
-            .map_err(PortError::new)?;
+            .map_err(network_error)?;
         if ranged {
             return Ok(bytes.to_vec());
         }
@@ -733,9 +735,9 @@ impl DriveService for GoogleDrive {
             .bearer_auth(token.secret())
             .send()
             .await
-            .map_err(PortError::new)?;
+            .map_err(network_error)?;
         let mut response = check_status(response).await?;
-        while let Some(chunk) = response.chunk().await.map_err(PortError::new)? {
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
             out.write(&chunk).await?;
         }
         Ok(())
@@ -854,6 +856,63 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// A local port nobody listens on.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_is_told_apart_and_hides_the_url() {
+        let drive = GoogleDrive::new(oauth2::reqwest::Client::new());
+        let url = format!("http://127.0.0.1:{}/files/secret-id", closed_port());
+        let error = drive
+            .get::<serde_json::Value>(&AccessToken::new("t"), url.parse().unwrap(), &[])
+            .await
+            .unwrap_err();
+        assert!(error.is_unreachable());
+        assert!(!error.to_string().contains("secret-id"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_dropped_in_the_answer_counts_as_unreachable() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{");
+        });
+        let drive = GoogleDrive::new(oauth2::reqwest::Client::new());
+        let url = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        let error = drive
+            .get::<serde_json::Value>(&AccessToken::new("t"), url, &[])
+            .await
+            .unwrap_err();
+        assert!(error.is_unreachable(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_error_answer_from_drive_is_not_unreachable() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno");
+        });
+        let drive = GoogleDrive::new(oauth2::reqwest::Client::new());
+        let url = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        let error = drive
+            .get::<serde_json::Value>(&AccessToken::new("t"), url, &[])
+            .await
+            .unwrap_err();
+        assert!(!error.is_unreachable());
+        assert!(error.to_string().contains("403"), "{error}");
+    }
 
     #[test]
     fn parses_about_response() {

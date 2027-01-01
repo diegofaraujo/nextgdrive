@@ -60,7 +60,7 @@ impl Ctx {
 
     pub fn toast(&self, message: &str) {
         if let Some(toasts) = self.toasts.upgrade() {
-            toasts.add_toast(adw::Toast::new(message));
+            toasts.add_toast(toast(message));
         }
     }
 
@@ -125,4 +125,16 @@ pub fn navigation_page(
         .title(title)
         .child(&toolbar)
         .build()
+}
+
+/// A toast that wraps its message: toasts cut their title to one line.
+pub fn toast(message: &str) -> adw::Toast {
+    let label = gtk::Label::builder()
+        .label(message)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .xalign(0.0)
+        .css_classes(["heading"])
+        .build();
+    adw::Toast::builder().custom_title(&label).build()
 }
