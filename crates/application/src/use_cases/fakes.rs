@@ -195,6 +195,8 @@ pub struct FakeDrive {
     pub range_calls: AtomicUsize,
     /// Makes every upload fail, as when offline.
     pub fail_uploads: std::sync::atomic::AtomicBool,
+    /// Makes metadata, content and uploads fail, as without internet.
+    pub offline: std::sync::atomic::AtomicBool,
     /// Uploads that reached Drive.
     pub uploads: AtomicUsize,
     /// Makes uploads also pause before reading the content, as a resumable
@@ -284,6 +286,13 @@ fn file_kind(content: &[u8]) -> ItemKind {
 }
 
 impl FakeDrive {
+    fn check_online(&self) -> Result<(), PortError> {
+        if self.offline.load(Ordering::Relaxed) {
+            return Err(PortError::new("no internet"));
+        }
+        Ok(())
+    }
+
     pub const QUOTA: StorageQuota = StorageQuota {
         usage: 5,
         limit: Some(15),
@@ -307,6 +316,7 @@ impl FakeDrive {
             children_calls: AtomicUsize::new(0),
             range_calls: AtomicUsize::new(0),
             fail_uploads: std::sync::atomic::AtomicBool::new(false),
+            offline: Default::default(),
             uploads: AtomicUsize::new(0),
             slow_sessions: std::sync::atomic::AtomicBool::new(false),
             next_upload_lag: AtomicUsize::new(0),
@@ -497,6 +507,7 @@ impl DriveService for FakeDrive {
     }
 
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
+        self.check_online()?;
         Self::check(token)?;
         self.get(id)
     }
@@ -627,6 +638,7 @@ impl DriveService for FakeDrive {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
+        self.check_online()?;
         Self::check(token)?;
         if self.fail_uploads.load(Ordering::Relaxed) {
             return Err(PortError::new("offline"));
@@ -725,6 +737,7 @@ impl DriveService for FakeDrive {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, PortError> {
+        self.check_online()?;
         Self::check(token)?;
         self.range_calls.fetch_add(1, Ordering::Relaxed);
         let state = self.state();
@@ -1182,16 +1195,15 @@ impl BlockCache for InMemoryBlocks {
     }
 }
 
+/// A staged file's details, once described, and its content.
+type Staged = (Option<StagedFile>, Vec<u8>);
+
 /// Staging area in memory.
 #[derive(Default)]
-pub struct InMemoryStaging(Mutex<HashMap<String, (StagedFile, Vec<u8>)>>);
+pub struct InMemoryStaging(Mutex<HashMap<String, Staged>>);
 
 impl InMemoryStaging {
-    fn with<T>(
-        &self,
-        key: &str,
-        f: impl FnOnce(&mut (StagedFile, Vec<u8>)) -> T,
-    ) -> Result<T, PortError> {
+    fn with<T>(&self, key: &str, f: impl FnOnce(&mut Staged) -> T) -> Result<T, PortError> {
         let mut files = self.0.lock().unwrap();
         files
             .get_mut(key)
@@ -1209,12 +1221,20 @@ impl StagingArea for InMemoryStaging {
         self.0
             .lock()
             .unwrap()
-            .insert(file.key.clone(), (file.clone(), Vec::new()));
+            .insert(file.key.clone(), (Some(file.clone()), Vec::new()));
+        Ok(())
+    }
+
+    fn begin(&self, key: &str) -> Result<(), PortError> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(key.into(), (None, Vec::new()));
         Ok(())
     }
 
     fn update(&self, file: &StagedFile) -> Result<(), PortError> {
-        self.with(&file.key, |entry| entry.0 = file.clone())
+        self.with(&file.key, |entry| entry.0 = Some(file.clone()))
     }
 
     fn list(&self) -> Result<Vec<StagedFile>, PortError> {
@@ -1223,7 +1243,7 @@ impl StagingArea for InMemoryStaging {
             .lock()
             .unwrap()
             .values()
-            .map(|(f, _)| f.clone())
+            .filter_map(|(f, _)| f.clone())
             .collect())
     }
 

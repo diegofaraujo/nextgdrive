@@ -14,6 +14,8 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 - Streaming mode: files that are never uploaded (`desktop.ini`, `.DS_Store`, editors' lock files) counted as waiting to be uploaded, which kept the account from ever switching to mirror mode. They no longer count, and stay on this computer, showing again if the account goes back to streaming mode.
 - Streaming mode: when a file was uploaded while a program still had it open (after an `fsync`, or a pause while writing it), the program's next write failed with "permission denied", leaving only the first part in Drive. The file now stays writable until the program closes it. Reported in #56.
+- Streaming mode: a file available offline (or otherwise in the cache) could be read but not opened for editing without internet. It can now be edited, the edit is uploaded when the connection is back, and saving no longer reports an error to the program when only the upload failed. Reported in #55.
+- Streaming mode: if the connection dropped, or the app was killed, while a file was being fetched to be edited, the part already fetched could be uploaded as a new version at the next start, cutting the file short in Drive.
 - Streaming mode: a file opened for writing and closed without changes stayed in the list of files to upload, which kept its later versions in Drive from showing and the account from switching to mirror mode.
 
 ## [1.0.3] - 2026-12-19

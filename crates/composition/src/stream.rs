@@ -9,9 +9,10 @@ use nextgdrive_adapter_cache::DiskBlockCache;
 use nextgdrive_adapter_fuse::{Mount, StreamBackend};
 use nextgdrive_adapter_localfs::DiskStaging;
 use nextgdrive_adapter_sqlite::SqliteDriveIndex;
+use nextgdrive_application::AppError;
 use nextgdrive_application::streaming::{
-    Entry, IndexedDrive, NodeAttr, NodeId, StreamConfig, StreamError, StreamState, StreamingDrive,
-    UpdateIndex, UploadOutcome,
+    Entry, Flushed, IndexedDrive, NodeAttr, NodeId, StreamConfig, StreamError, StreamState,
+    StreamingDrive, UpdateIndex, UploadOutcome,
 };
 use nextgdrive_domain::{Account, StorageQuota};
 use nextgdrive_i18n::Localizer;
@@ -97,6 +98,14 @@ impl AccountStream {
         }
     }
 
+    fn upload_failed(&self, name: String, error: &AppError) {
+        (self.events)(StreamEvent::UploadFailed {
+            account: self.account.email.to_string(),
+            name,
+            message: self.i18n.app_error(error),
+        });
+    }
+
     /// Lets the background task list what browsing queued.
     fn wake_refresh(&self) {
         if self.fs().refresh_pending() {
@@ -138,11 +147,7 @@ impl AccountStream {
         for (name, result) in self.fs().upload_pending().await {
             match result {
                 Ok(outcome) => self.log_outcome(&outcome),
-                Err(e) => (self.events)(StreamEvent::UploadFailed {
-                    account: self.account.email.to_string(),
-                    name,
-                    message: self.i18n.app_error(&e),
-                }),
+                Err(e) => self.upload_failed(name, &e),
             }
         }
     }
@@ -186,8 +191,10 @@ impl StreamBackend for AccountStream {
     }
 
     async fn flush(&self, id: NodeId) -> Result<(), StreamError> {
-        if let Some(outcome) = self.fs().flush(id).await? {
-            self.log_outcome(&outcome);
+        match self.fs().flush(id).await? {
+            Flushed::Nothing => {}
+            Flushed::Uploaded(outcome) => self.log_outcome(&outcome),
+            Flushed::Postponed { name, error } => self.upload_failed(name, &error),
         }
         Ok(())
     }
