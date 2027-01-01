@@ -84,6 +84,16 @@
   </branding>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.4" date="2027-01-01">
+      <description>
+        <ul>
+          <li>Fixed: in streamed folders, a connection lost while a file was being opened for editing could leave it cut short in Google Drive</li>
+          <li>Fixed: in streamed folders, programs could not go on writing to a file they kept open once it was uploaded</li>
+          <li>In streamed folders, files available offline can be edited without internet, and are uploaded once it is back</li>
+          <li>Fixed: accounts could not switch to mirror mode when only files that are never uploaded, such as desktop.ini, were left</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.3" date="2026-12-19">
       <description>
         <ul>

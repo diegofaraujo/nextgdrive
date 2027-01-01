@@ -6,6 +6,8 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+## [1.0.4] - 2027-01-01
+
 ### Changed
 
 - Streaming mode: a file that a program keeps open and goes on writing is uploaded in the background once it has been unchanged for 2 seconds, instead of every 2 seconds while being written.
@@ -97,7 +99,8 @@ First release.
 - Tray app with notifications and start at login; command-line interface with the same features.
 - English, Portuguese (Brazil) and Spanish.
 
-[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.0...v1.0.1
