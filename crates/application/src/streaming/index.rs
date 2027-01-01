@@ -9,7 +9,7 @@ use nextgdrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId};
 
 use crate::ports::{
     AccessToken, Authenticator, ChangedItems, Changes, CredentialStore, DriveAccountInfo,
-    DriveIndex, DriveService, FileReader, FileWriter, ItemChange, PortError, UploadTarget,
+    DriveIndex, DriveService, FileReader, FileWriter, ItemChange, Lookup, PortError, UploadTarget,
 };
 use crate::{AppError, TokenProvider};
 
@@ -196,6 +196,20 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     /// Always from Drive: callers ask to check what is there now.
     async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
         self.drive.item(token, id).await
+    }
+
+    async fn find(&self, token: &AccessToken, id: &DriveItemId) -> Result<Lookup, PortError> {
+        let found = self.drive.find(token, id).await?;
+        // Looked for when an upload's answer was lost: recorded as the upload
+        // would have been.
+        if let Lookup::Found(item) = &found {
+            self.record(ItemChange::Changed(item.clone()));
+        }
+        Ok(found)
+    }
+
+    async fn new_ids(&self, token: &AccessToken) -> Result<Vec<DriveItemId>, PortError> {
+        self.drive.new_ids(token).await
     }
 
     async fn changes_since(

@@ -2,7 +2,7 @@ use std::time::SystemTime;
 
 use nextgdrive_application::ports::{
     AccessToken, ChangedItems, Changes, DriveAccountInfo, DriveService, FileReader, FileWriter,
-    ItemChange, PortError, UploadTarget,
+    ItemChange, Lookup, PortError, UploadTarget,
 };
 use nextgdrive_domain::{
     Account, AccountId, Capabilities, Drive, DriveItem, DriveItemId, DriveKind, Email, ItemKind,
@@ -158,7 +158,11 @@ async fn check_status(
     let message = serde_json::from_slice::<ApiError>(&body)
         .map(|e| e.error.message)
         .unwrap_or_else(|_| String::from_utf8_lossy(&body).into_owned());
-    Err(PortError::new(format!("HTTP {status}: {message}")))
+    let error = format!("HTTP {status}: {message}");
+    Err(match status {
+        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => PortError::refused(error),
+        _ => PortError::new(error),
+    })
 }
 
 fn upload_endpoint(segments: &[&str]) -> Url {
@@ -211,6 +215,19 @@ struct File {
     parents: Vec<String>,
     web_view_link: Option<String>,
     capabilities: Option<FileCapabilities>,
+}
+
+#[derive(Deserialize)]
+struct FoundFile {
+    #[serde(default)]
+    trashed: bool,
+    #[serde(flatten)]
+    file: File,
+}
+
+#[derive(Deserialize)]
+struct GeneratedIds {
+    ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -396,6 +413,44 @@ impl DriveService for GoogleDrive {
         file_to_item(file)
     }
 
+    async fn find(&self, token: &AccessToken, id: &DriveItemId) -> Result<Lookup, PortError> {
+        let response = self
+            .http
+            .get(endpoint(&["files", id.as_str()]))
+            .query(&[
+                ("fields", format!("trashed,{FILE_FIELDS}").as_str()),
+                ("supportsAllDrives", "true"),
+            ])
+            .bearer_auth(token.secret())
+            .send()
+            .await
+            .map_err(network_error)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Lookup::Missing);
+        }
+        let body = check_status(response)
+            .await?
+            .bytes()
+            .await
+            .map_err(network_error)?;
+        let found: FoundFile = serde_json::from_slice(&body).map_err(PortError::new)?;
+        if found.trashed {
+            return Ok(Lookup::Trashed);
+        }
+        Ok(Lookup::Found(file_to_item(found.file)?))
+    }
+
+    async fn new_ids(&self, token: &AccessToken) -> Result<Vec<DriveItemId>, PortError> {
+        let ids: GeneratedIds = self
+            .get(
+                token,
+                endpoint(&["files", "generateIds"]),
+                &[("count", "100"), ("space", "drive"), ("type", "files")],
+            )
+            .await?;
+        Ok(ids.ids.into_iter().map(DriveItemId::new).collect())
+    }
+
     async fn changes_since(
         &self,
         token: &AccessToken,
@@ -537,11 +592,17 @@ impl DriveService for GoogleDrive {
     ) -> Result<DriveItem, PortError> {
         let modified = humantime::format_rfc3339_millis(modified).to_string();
         let (method, url, metadata) = match target {
-            UploadTarget::New { parent, name } => (
-                Method::POST,
-                upload_endpoint(&["files"]),
-                serde_json::json!({ "name": name, "parents": [parent.as_str()], "modifiedTime": modified }),
-            ),
+            UploadTarget::New { parent, name, id } => {
+                let mut metadata = serde_json::json!({
+                    "name": name,
+                    "parents": [parent.as_str()],
+                    "modifiedTime": modified,
+                });
+                if let Some(id) = id {
+                    metadata["id"] = id.as_str().into();
+                }
+                (Method::POST, upload_endpoint(&["files"]), metadata)
+            }
             UploadTarget::Existing(id) => (
                 Method::PATCH,
                 upload_endpoint(&["files", id.as_str()]),
@@ -910,7 +971,7 @@ mod tests {
             .get::<serde_json::Value>(&AccessToken::new("t"), url, &[])
             .await
             .unwrap_err();
-        assert!(!error.is_unreachable());
+        assert!(!error.is_unreachable() && error.is_refused());
         assert!(error.to_string().contains("403"), "{error}");
     }
 

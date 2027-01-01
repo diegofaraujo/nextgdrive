@@ -269,6 +269,7 @@ mod tests {
                     parent: DriveItemId::new("docs"),
                 },
                 modified: std::time::SystemTime::UNIX_EPOCH,
+                reserved: None,
             })
             .unwrap();
 
@@ -293,6 +294,7 @@ mod tests {
                     parent: DriveItemId::new("docs"),
                 },
                 modified: std::time::SystemTime::UNIX_EPOCH,
+                reserved: None,
             })
             .unwrap();
 

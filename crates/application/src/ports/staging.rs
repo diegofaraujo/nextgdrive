@@ -26,6 +26,10 @@ pub struct StagedFile {
     pub name: String,
     pub target: StagedTarget,
     pub modified: SystemTime,
+    /// The id the file this creates in Drive has, or will have: chosen and
+    /// saved before uploading, so that if Drive's answer is lost the next try
+    /// finds the file already there instead of creating another.
+    pub reserved: Option<DriveItemId>,
 }
 
 impl StagedFile {

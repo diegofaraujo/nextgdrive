@@ -50,9 +50,21 @@ pub enum UploadTarget<'a> {
     New {
         parent: &'a DriveItemId,
         name: &'a str,
+        /// From `DriveService::new_ids`; Drive picks one if none is given,
+        /// and refuses one already taken.
+        id: Option<&'a DriveItemId>,
     },
     /// New content for an existing file (kept as a new version in Drive).
     Existing(&'a DriveItemId),
+}
+
+/// What an id stands for in Drive (see `DriveService::find`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Found(DriveItem),
+    Trashed,
+    /// Nothing has this id, or nothing this account can see.
+    Missing,
 }
 
 /// Google Drive API.
@@ -100,6 +112,19 @@ pub trait DriveService: Sync {
         token: &AccessToken,
         id: &DriveItemId,
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
+
+    /// Like `item`, for an id that may not be in use.
+    fn find(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+    ) -> impl Future<Output = Result<Lookup, PortError>> + Send;
+
+    /// Some unused ids for files to be created.
+    fn new_ids(
+        &self,
+        token: &AccessToken,
+    ) -> impl Future<Output = Result<Vec<DriveItemId>, PortError>> + Send;
 
     /// Reads the change feed from `cursor`, or just gets the current position
     /// when there is no cursor yet.

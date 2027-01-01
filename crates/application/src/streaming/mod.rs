@@ -20,7 +20,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -384,6 +384,8 @@ pub struct StreamState {
     /// Shown as the modification time of folders Drive gives none for.
     mounted_at: SystemTime,
     table: Mutex<Table>,
+    /// Ids for files to be created in Drive, asked for in batches.
+    spare_ids: Mutex<Vec<DriveItemId>>,
 }
 
 impl StreamState {
@@ -404,7 +406,19 @@ impl StreamState {
             config,
             mounted_at,
             table: Mutex::new(table),
+            spare_ids: Mutex::default(),
         }
+    }
+
+    fn spare_id(&self) -> Option<DriveItemId> {
+        self.spare_ids.lock().expect("ids poisoned").pop()
+    }
+
+    /// Keeps ids for later, and takes one.
+    fn keep_ids(&self, ids: Vec<DriveItemId>) -> Option<DriveItemId> {
+        let mut spare = self.spare_ids.lock().expect("ids poisoned");
+        spare.extend(ids);
+        spare.pop()
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
@@ -894,10 +908,18 @@ where
         fetched: Fetched,
     ) -> Option<(DriveItemId, HashMap<DriveItemId, String>)> {
         let Fetched {
-            children,
+            mut children,
             names_at,
             recorded,
         } = fetched;
+        // Created in Drive by an upload not recorded yet (it is ending, or
+        // its answer was lost): the staged file stands for it.
+        let reserved: HashSet<String> = table
+            .staged
+            .values()
+            .filter_map(|s| s.file.reserved.as_ref().map(ToString::to_string))
+            .collect();
+        children.retain(|(key, ..)| !reserved.contains(key));
         let folder_id = match table.content(dir) {
             Some(Content::Folder(folder)) => Some(folder),
             _ => None,
