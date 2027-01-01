@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
 use nextgdrive_domain::DriveItemId;
+use nextgdrive_domain::local_name::is_ignored;
 
 use super::PortError;
 
@@ -25,6 +26,14 @@ pub struct StagedFile {
     pub name: String,
     pub target: StagedTarget,
     pub modified: SystemTime,
+}
+
+impl StagedFile {
+    /// Whether it is ever uploaded: editors' temporary files and the like
+    /// only live here.
+    pub fn is_uploaded(&self) -> bool {
+        !is_ignored(&self.name)
+    }
 }
 
 /// Local content of streamed files being written, kept until it is safely

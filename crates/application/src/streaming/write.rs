@@ -89,6 +89,7 @@ where
     G: StagingArea,
 {
     /// Picks up files staged before a restart, so they are shown and uploaded.
+    /// Returns how many are to be uploaded.
     pub fn recover(&self) -> Result<usize, AppError> {
         let mut files = Vec::new();
         for file in self.staging.list().map_err(AppError::Storage)? {
@@ -122,7 +123,7 @@ where
             );
         }
         table.invalidate_all();
-        Ok(files.len())
+        Ok(files.iter().filter(|f| f.is_uploaded()).count())
     }
 
     /// Whether a staged file holds just the version it was begun from: still
@@ -160,7 +161,7 @@ where
             table
                 .staged
                 .values()
-                .filter(|s| s.dirty() && !is_ignored(&s.file.name))
+                .filter(|s| s.dirty() && s.file.is_uploaded())
                 .filter(|s| s.retry_after.is_none_or(|at| Instant::now() >= at))
                 .filter(|s| {
                     let closed_edit = matches!(s.file.target, StagedTarget::Existing { .. })
@@ -655,7 +656,7 @@ where
         let Some((file, generation, _claim)) = self.claim_upload(key) else {
             return Ok(UploadOutcome::default());
         };
-        if is_ignored(&file.name) {
+        if !file.is_uploaded() {
             return Ok(UploadOutcome::default());
         }
         let Sent {
