@@ -10,13 +10,13 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use fuser::{
-    BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    TimeOrNow, WriteFlags,
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    InitFlags, KernelConfig, LockOwner, Mode, MountOption, OpenFlags, RenameFlags, ReplyAttr,
+    ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
+    ReplyWrite, Request, SecurityContext, SetAttr, WriteFlags,
 };
 use nextgdrive_application::streaming::{Entry, NodeAttr, NodeId, NodeKind, StreamError};
 use nextgdrive_domain::StorageQuota;
@@ -155,6 +155,13 @@ impl<B: StreamBackend> StreamFs<B> {
 }
 
 impl<B: StreamBackend> Filesystem for StreamFs<B> {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // With it, the pieces of one large direct read or write arrive at once
+        // and out of order: reads would not look sequential (no readahead).
+        config.remove_capabilities(InitFlags::FUSE_ASYNC_DIO);
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = match utf8(name) {
             Ok(name) => name,
@@ -180,23 +187,14 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        attrs: SetAttr,
         _fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         // Only the size matters; owners, modes and times are Drive's.
         self.spawn(|backend, owner| async move {
-            if let Some(size) = size
+            if let Some(size) = attrs.size
                 && let Err(e) = backend.set_len(ino.0, size).await
             {
                 return reply.error(errno(&*backend, &e));
@@ -208,7 +206,14 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         });
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let writing = flags.0 & O_ACCMODE != 0;
         let truncate = flags.0 & O_TRUNC != 0;
         self.spawn(|backend, _| async move {
@@ -299,9 +304,12 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
+        _mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        _owner: fuser::Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let name = match utf8(name) {
@@ -327,8 +335,10 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        _mode: Mode,
+        _umask: Mode,
+        _owner: fuser::Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let name = match utf8(name) {
@@ -377,6 +387,7 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
         // RENAME_NOREPLACE / RENAME_EXCHANGE are not supported.
@@ -647,5 +658,188 @@ mod tests {
 
         drop(mounted);
         assert!(!is_mounted(dir.path()));
+    }
+
+    /// Quitting must neither fail nor hang because a program has a file open.
+    #[test]
+    #[ignore = "needs FUSE; run with --ignored"]
+    fn unmounts_while_a_file_is_open() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        let dir = tempfile::tempdir_in(home).unwrap();
+
+        let mounted = mount(Arc::new(OneFile), dir.path(), runtime.handle().clone()).unwrap();
+        let open = std::fs::File::open(dir.path().join("hello.txt")).unwrap();
+
+        let started = std::time::Instant::now();
+        drop(mounted);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!is_mounted(dir.path()));
+        drop(open);
+    }
+
+    struct Node {
+        parent: NodeId,
+        name: String,
+        kind: NodeKind,
+        data: Vec<u8>,
+    }
+
+    /// A writable tree in memory.
+    #[derive(Default)]
+    struct InMemory(std::sync::Mutex<std::collections::BTreeMap<NodeId, Node>>);
+
+    impl InMemory {
+        fn attr_of(id: NodeId, node: &Node) -> NodeAttr {
+            NodeAttr {
+                id,
+                kind: node.kind,
+                size: node.data.len() as u64,
+                modified: UNIX_EPOCH,
+                private: false,
+            }
+        }
+        fn children(&self, dir: NodeId) -> Vec<Entry> {
+            let nodes = self.0.lock().unwrap();
+            let children = nodes.iter().filter(|(_, n)| n.parent == dir);
+            children
+                .map(|(id, n)| Entry {
+                    name: n.name.clone(),
+                    attr: Self::attr_of(*id, n),
+                })
+                .collect()
+        }
+        fn child(&self, dir: NodeId, name: &str) -> Option<Entry> {
+            self.children(dir).into_iter().find(|e| e.name == name)
+        }
+        fn add(&self, dir: NodeId, name: &str, kind: NodeKind) -> Entry {
+            let mut nodes = self.0.lock().unwrap();
+            let id = nodes.keys().last().map_or(ROOT, |id| *id) + 1;
+            let node = Node {
+                parent: dir,
+                name: name.into(),
+                kind,
+                data: Vec::new(),
+            };
+            let attr = Self::attr_of(id, &node);
+            nodes.insert(id, node);
+            Entry {
+                name: name.into(),
+                attr,
+            }
+        }
+        fn with<T>(&self, id: NodeId, f: impl FnOnce(&mut Node) -> T) -> Result<T, StreamError> {
+            let mut nodes = self.0.lock().unwrap();
+            nodes.get_mut(&id).map(f).ok_or(StreamError::NotFound)
+        }
+        fn remove(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+            let entry = self.child(dir, name).ok_or(StreamError::NotFound)?;
+            self.0.lock().unwrap().remove(&entry.attr.id);
+            Ok(())
+        }
+    }
+
+    impl StreamBackend for InMemory {
+        fn attr(&self, id: NodeId) -> Option<NodeAttr> {
+            if id == ROOT {
+                return OneFile.attr(ROOT);
+            }
+            self.with(id, |node| Self::attr_of(id, node)).ok()
+        }
+        async fn list(&self, dir: NodeId) -> Result<Vec<Entry>, StreamError> {
+            Ok(self.children(dir))
+        }
+        async fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<Entry>, StreamError> {
+            Ok(self.child(dir, name))
+        }
+        async fn read(&self, id: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
+            self.with(id, |node| {
+                let rest = node.data.iter().skip(offset as usize);
+                rest.take(size as usize).copied().collect()
+            })
+        }
+        async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+            Ok(self.add(dir, name, NodeKind::File))
+        }
+        async fn open_write(&self, id: NodeId, truncate: bool) -> Result<(), StreamError> {
+            self.with(id, |node| {
+                if truncate {
+                    node.data.clear();
+                }
+            })
+        }
+        fn write(&self, id: NodeId, offset: u64, data: &[u8]) -> Result<u32, StreamError> {
+            self.with(id, |node| {
+                let start = offset as usize;
+                let end = start + data.len();
+                node.data.resize(node.data.len().max(end), 0);
+                node.data[start..end].copy_from_slice(data);
+                data.len() as u32
+            })
+        }
+        async fn set_len(&self, id: NodeId, len: u64) -> Result<(), StreamError> {
+            self.with(id, |node| node.data.resize(len as usize, 0))
+        }
+        async fn flush(&self, _: NodeId) -> Result<(), StreamError> {
+            Ok(())
+        }
+        async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+            Ok(self.add(dir, name, NodeKind::Dir))
+        }
+        async fn unlink(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+            self.remove(dir, name)
+        }
+        async fn rmdir(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+            self.remove(dir, name)
+        }
+        async fn rename(
+            &self,
+            dir: NodeId,
+            name: &str,
+            new_dir: NodeId,
+            new_name: &str,
+        ) -> Result<(), StreamError> {
+            let entry = self.child(dir, name).ok_or(StreamError::NotFound)?;
+            self.with(entry.attr.id, |node| {
+                node.parent = new_dir;
+                node.name = new_name.into();
+            })
+        }
+        async fn quota(&self) -> Option<StorageQuota> {
+            None
+        }
+        fn report(&self, _: &StreamError) {}
+    }
+
+    #[test]
+    #[ignore = "needs FUSE; run with --ignored"]
+    fn creates_writes_truncates_and_renames() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        let dir = tempfile::tempdir_in(home).unwrap();
+        let backend = Arc::new(InMemory::default());
+        let mounted = mount(backend, dir.path(), runtime.handle().clone()).unwrap();
+
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let (old, new) = (dir.path().join("a.txt"), folder.join("b.txt"));
+        // Larger than one request.
+        let content: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&old, &content).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        assert!(!old.exists());
+        assert!(std::fs::read(&new).unwrap() == content);
+
+        let file = std::fs::File::options().write(true).open(&new).unwrap();
+        file.set_len(10).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&new).unwrap(), content[..10]);
+        std::fs::write(&new, b"again").unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), b"again");
+
+        std::fs::remove_file(&new).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(mounted);
     }
 }
