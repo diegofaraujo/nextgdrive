@@ -78,13 +78,12 @@ pub enum ServeError {
 /// alive for as long as the service should exist.
 pub async fn serve(control: Arc<dyn HostControl>) -> Result<zbus::Connection, ServeError> {
     let connection = zbus::connection::Builder::session()
-        .and_then(|b| b.serve_at(OBJECT_PATH, Service(control)))
-        .map_err(ServeError::Bus)?
+        .serve_at(OBJECT_PATH, Service(control))
         .build()
         .await
         .map_err(ServeError::Bus)?;
-    // Without `DoNotQueue`, a second process would silently wait in line.
-    let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
+    // Without `DO_NOT_QUEUE`, a second process would silently wait in line.
+    let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
     match connection.request_name_with_flags(BUS_NAME, flags).await {
         Ok(
             zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner,

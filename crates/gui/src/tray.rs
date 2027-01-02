@@ -147,16 +147,16 @@ impl ksni::Tray for Tray {
     }
 
     /// Left click opens the window.
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let _ = self.actions.send(TrayAction::Open);
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         self.shown.set(true);
     }
 
     /// Keeps waiting: the panel may come back (or its extension be enabled).
-    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+    fn tray_unavailable(&self, _reason: ksni::Error) -> bool {
         self.shown.set(false);
         true
     }
@@ -179,7 +179,7 @@ impl ksni::Tray for Tray {
         items.push(
             StandardItem {
                 label: i18n.tr("tray-open"),
-                activate: Box::new(|t: &mut Self| {
+                activate: Box::new(|t: &mut Self, _| {
                     let _ = t.actions.send(TrayAction::Open);
                 }),
                 ..StandardItem::default()
@@ -190,7 +190,7 @@ impl ksni::Tray for Tray {
             StandardItem {
                 label: i18n.tr("tray-sync-now"),
                 enabled: self.status.state != STATE_SYNCING,
-                activate: Box::new(|t: &mut Self| t.host.sync_now()),
+                activate: Box::new(|t: &mut Self, _| t.host.sync_now()),
                 ..StandardItem::default()
             }
             .into(),
@@ -199,7 +199,7 @@ impl ksni::Tray for Tray {
         items.push(
             StandardItem {
                 label: i18n.tr(if paused { "tray-resume" } else { "tray-pause" }),
-                activate: Box::new(move |t: &mut Self| {
+                activate: Box::new(move |t: &mut Self, _| {
                     if paused {
                         t.host.resume();
                     } else {
@@ -214,7 +214,7 @@ impl ksni::Tray for Tray {
         items.push(
             StandardItem {
                 label: i18n.tr("tray-quit"),
-                activate: Box::new(|t: &mut Self| {
+                activate: Box::new(|t: &mut Self, _| {
                     let _ = t.actions.send(TrayAction::Quit);
                 }),
                 ..StandardItem::default()

@@ -6,6 +6,11 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Changed
+
+- Building from source needs Rust 1.96 or newer (it was 1.92).
+- Updated the libraries used to talk to the desktop (tray icon, keyring, portals) to their current major versions, all on zbus 6. Accounts stay signed in.
+
 ## [1.0.5] - 2027-01-02
 
 ### Fixed
