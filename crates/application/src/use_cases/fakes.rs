@@ -15,8 +15,8 @@ use crate::ports::{
     AccessGrant, AccessToken, AccountRepository, Authenticator, AuthorizedTokens, BlockCache,
     BlockKey, ChangedItems, Changes, CredentialStore, DirEntry, DriveAccountInfo, DriveIndex,
     DriveService, FileReader, FileWriter, IndexStatus, ItemChange, LocalFileSystem, LocalMetadata,
-    PendingAuthorization, PortError, RefreshToken, SettingsRepository, StagedFile, StagingArea,
-    SyncStateStore, SyncedItem, UploadTarget,
+    Lookup, PendingAuthorization, PortError, RefreshToken, SettingsRepository, StagedFile,
+    StagingArea, SyncStateStore, SyncedItem, UploadTarget,
 };
 
 #[derive(Default)]
@@ -197,6 +197,10 @@ pub struct FakeDrive {
     pub fail_uploads: std::sync::atomic::AtomicBool,
     /// Makes metadata, content and uploads fail, as without internet.
     pub offline: std::sync::atomic::AtomicBool,
+    /// The next upload reaches Drive, but its answer is lost.
+    pub lose_next_answer: std::sync::atomic::AtomicBool,
+    /// Refuses files created with an id chosen beforehand.
+    pub refuse_ids: std::sync::atomic::AtomicBool,
     /// Uploads that reached Drive.
     pub uploads: AtomicUsize,
     /// Makes uploads also pause before reading the content, as a resumable
@@ -317,6 +321,8 @@ impl FakeDrive {
             range_calls: AtomicUsize::new(0),
             fail_uploads: std::sync::atomic::AtomicBool::new(false),
             offline: Default::default(),
+            lose_next_answer: Default::default(),
+            refuse_ids: Default::default(),
             uploads: AtomicUsize::new(0),
             slow_sessions: std::sync::atomic::AtomicBool::new(false),
             next_upload_lag: AtomicUsize::new(0),
@@ -512,6 +518,22 @@ impl DriveService for FakeDrive {
         self.get(id)
     }
 
+    async fn find(&self, token: &AccessToken, id: &DriveItemId) -> Result<Lookup, PortError> {
+        self.check_online()?;
+        Self::check(token)?;
+        if self.state().trashed.contains(id) {
+            return Ok(Lookup::Trashed);
+        }
+        Ok(self.get(id).map_or(Lookup::Missing, Lookup::Found))
+    }
+
+    async fn new_ids(&self, token: &AccessToken) -> Result<Vec<DriveItemId>, PortError> {
+        self.check_online()?;
+        Self::check(token)?;
+        let mut state = self.state();
+        Ok(vec![state.new_id(), state.new_id()])
+    }
+
     async fn changes_since(
         &self,
         token: &AccessToken,
@@ -662,13 +684,22 @@ impl DriveService for FakeDrive {
         for _ in 0..=self.next_upload_lag.swap(0, Ordering::Relaxed) {
             tokio::task::yield_now().await;
         }
+        if self.refuse_ids.load(Ordering::Relaxed)
+            && matches!(target, UploadTarget::New { id: Some(_), .. })
+        {
+            return Err(PortError::refused("400: file id not usable"));
+        }
         self.uploads.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state();
         state.version += 1;
         let item = match target {
-            UploadTarget::New { parent, name } => {
+            UploadTarget::New { parent, name, id } => {
+                let id = id.cloned().unwrap_or_else(|| state.new_id());
+                if state.items.contains_key(&id) || state.trashed.contains(&id) {
+                    return Err(PortError::new("409: id already in use"));
+                }
                 let item = DriveItem {
-                    id: state.new_id(),
+                    id,
                     name: name.into(),
                     kind: file_kind(&bytes),
                     modified,
@@ -692,6 +723,9 @@ impl DriveService for FakeDrive {
             }
         };
         state.contents.insert(item.id.clone(), bytes);
+        if self.lose_next_answer.swap(false, Ordering::Relaxed) {
+            return Err(PortError::unreachable("connection dropped"));
+        }
         Ok(item)
     }
 

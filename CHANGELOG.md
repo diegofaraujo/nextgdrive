@@ -6,6 +6,10 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+### Fixed
+
+- Streaming mode: if the connection dropped right after a new file reached Drive, before Drive's answer arrived, the file was uploaded again and there were two of it.
+
 ## [1.0.4] - 2027-01-01
 
 ### Changed

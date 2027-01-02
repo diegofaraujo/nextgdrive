@@ -28,7 +28,7 @@ use super::{
 use crate::AppError;
 use crate::ports::{
     AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, FileReader,
-    PortError, SettingsRepository, StagedFile, StagedTarget, StagingArea, UploadTarget,
+    Lookup, PortError, SettingsRepository, StagedFile, StagedTarget, StagingArea, UploadTarget,
 };
 
 /// What uploading a staged file did.
@@ -49,6 +49,12 @@ pub enum Flushed {
     },
     /// Uploading failed: the edit is kept here and retried later.
     Postponed { name: String, error: AppError },
+}
+
+/// See `reserve`.
+enum Reserved {
+    New(DriveItemId),
+    Arrived(DriveItem),
 }
 
 /// Reads a staged file for uploading.
@@ -146,12 +152,16 @@ where
         let StagedTarget::Existing { base_version, .. } = &file.target else {
             return Ok(false);
         };
+        Ok(self.staged_md5(&file.key)? == *base_version)
+    }
+
+    fn staged_md5(&self, key: &str) -> Result<String, AppError> {
         let mut hash = Md5::new();
         let mut offset = 0;
         loop {
             let data = self
                 .staging
-                .read_at(&file.key, offset, 1 << 20)
+                .read_at(key, offset, 1 << 20)
                 .map_err(AppError::Storage)?;
             if data.is_empty() {
                 break;
@@ -159,8 +169,7 @@ where
             hash.update(&data);
             offset += data.len() as u64;
         }
-        let md5: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        Ok(md5 == *base_version)
+        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Uploads staged files with changes not in Drive yet: edits of existing
@@ -205,6 +214,7 @@ where
             name: name.to_owned(),
             target: StagedTarget::New { parent },
             modified: SystemTime::now(),
+            reserved: None,
         };
         self.staging.create(&file).map_err(AppError::Storage)?;
         let mut table = self.state.table();
@@ -316,6 +326,7 @@ where
                             base_version: version.clone(),
                         },
                         modified: node_info.map_or_else(SystemTime::now, |n| n.modified),
+                        reserved: None,
                     }
                 };
                 let len = if truncate { 0 } else { size };
@@ -487,6 +498,7 @@ where
                 if let Some(StagedTarget::Existing { id, .. }) = target {
                     self.trash_item(&id, &self.folder_of(dir)?).await?;
                 }
+                self.discard_created(&key).await;
                 self.drop_staged(&key)?;
             }
             Content::File { id, .. } | Content::Shortcut { id, .. } => {
@@ -576,6 +588,9 @@ where
         if let Content::Staged(key) = &content
             && let Some(StagedTarget::New { .. }) = source_target
         {
+            if target.is_some() {
+                self.discard_created(key).await;
+            }
             let new_target = match &target {
                 None => StagedTarget::New {
                     parent: new_parent.clone(),
@@ -588,6 +603,7 @@ where
                     },
                     Some(Content::Staged(other)) => {
                         let replaced = self.staged_target(&other);
+                        self.discard_created(&other).await;
                         self.drop_staged(&other)?;
                         replaced.unwrap_or(StagedTarget::New {
                             parent: new_parent.clone(),
@@ -814,27 +830,147 @@ where
             }
             StagedTarget::New { parent } => (Some((parent.clone(), file.name.clone())), None, None),
         };
+        // Set when creating: the id to create it with.
+        let mut reserved = None;
+        if let Some((parent, name)) = &created {
+            match self.reserve(key, file, &token).await? {
+                Reserved::New(id) => reserved = Some(id),
+                // An earlier try got there, and only its answer was lost.
+                Reserved::Arrived(mut item) => {
+                    if item.name != *name || !item.parents.contains(parent) {
+                        let from = item.parents.first().unwrap_or(parent).clone();
+                        item = self
+                            .drive
+                            .move_item(&token, &item.id, &from, parent, name)
+                            .await
+                            .map_err(AppError::Drive)?;
+                    }
+                    if self.staged_md5(key)? != version_of(&item) {
+                        item = self
+                            .send_to(key, file, &token, UploadTarget::Existing(&item.id), len)
+                            .await?;
+                    }
+                    return Ok(Sent {
+                        token,
+                        item,
+                        created,
+                        current,
+                    });
+                }
+            }
+        }
         let target = match (&created, &existing) {
-            (Some((parent, name)), _) => UploadTarget::New { parent, name },
+            (Some((parent, name)), _) => UploadTarget::New {
+                parent,
+                name,
+                id: reserved.as_ref(),
+            },
             (None, Some(id)) => UploadTarget::Existing(id),
             (None, None) => unreachable!("one of them is set"),
         };
-        let mut reader = StagedReader {
-            staging: self.staging,
-            key: key.to_owned(),
-            offset: 0,
+        let item = match (self.send_to(key, file, &token, target, len).await, &created) {
+            // Google does not document everywhere chosen ids are accepted.
+            // Nothing was created: let Drive choose.
+            (Err(AppError::Drive(e)), Some((parent, name))) if e.is_refused() => {
+                let target = UploadTarget::New {
+                    parent,
+                    name,
+                    id: None,
+                };
+                self.send_to(key, file, &token, target, len).await?
+            }
+            (result, _) => result?,
         };
-        let item = self
-            .drive
-            .upload(&token, target, len, file.modified, &mut reader)
-            .await
-            .map_err(AppError::Drive)?;
         Ok(Sent {
             token,
             item,
             created,
             current,
         })
+    }
+
+    async fn send_to(
+        &self,
+        key: &str,
+        file: &StagedFile,
+        token: &AccessToken,
+        target: UploadTarget<'_>,
+        len: u64,
+    ) -> Result<DriveItem, AppError> {
+        let mut reader = StagedReader {
+            staging: self.staging,
+            key: key.to_owned(),
+            offset: 0,
+        };
+        self.drive
+            .upload(token, target, len, file.modified, &mut reader)
+            .await
+            .map_err(AppError::Drive)
+    }
+
+    /// The id for the file about to be created in Drive, saved before it is
+    /// used. If an earlier try had one already, looks for the file first.
+    async fn reserve(
+        &self,
+        key: &str,
+        file: &StagedFile,
+        token: &AccessToken,
+    ) -> Result<Reserved, AppError> {
+        if let Some(id) = &file.reserved {
+            match self.drive.find(token, id).await.map_err(AppError::Drive)? {
+                Lookup::Found(item) => return Ok(Reserved::Arrived(item)),
+                // The same id again: Drive refuses it if that try gets there
+                // after all.
+                Lookup::Missing => return Ok(Reserved::New(id.clone())),
+                // Taken, by a file the user does not want.
+                Lookup::Trashed => {}
+            }
+        }
+        let spare = self.state.spare_id();
+        let id = match spare {
+            Some(id) => id,
+            None => {
+                let ids = self.drive.new_ids(token).await.map_err(AppError::Drive)?;
+                self.state
+                    .keep_ids(ids)
+                    .ok_or_else(|| AppError::Drive(PortError::new("Drive gave no file ids")))?
+            }
+        };
+        let described = {
+            let mut table = self.state.table();
+            table.staged.get_mut(key).map(|staging| {
+                staging.file.reserved = Some(id.clone());
+                staging.file.clone()
+            })
+        };
+        if let Some(described) = described {
+            self.staging.update(&described).map_err(AppError::Storage)?;
+        }
+        Ok(Reserved::New(id))
+    }
+
+    /// Before a staged file is dropped, or becomes the content of another
+    /// file: an earlier try to create it may have reached Drive without this
+    /// computer knowing, and that copy must not stay. Best effort. An upload
+    /// in flight is left alone: it sees to this itself when it ends.
+    async fn discard_created(&self, key: &str) {
+        let reserved = {
+            let mut table = self.state.table();
+            if table.uploading.contains_key(key) {
+                return;
+            }
+            table
+                .staged
+                .get_mut(key)
+                .and_then(|s| s.file.reserved.take())
+        };
+        let Some(id) = reserved else { return };
+        let Ok(token) = self.tokens.access_token(self.account).await else {
+            return;
+        };
+        if let Ok(Lookup::Found(_)) = self.drive.find(&token, &id).await {
+            let _ = self.drive.trash(&token, &id).await;
+        }
     }
 
     /// After an upload of an edit of `id` begun from version `replaced`, a
@@ -899,6 +1035,7 @@ where
                     base_version: version_of(item),
                 },
             );
+            staging.file.reserved = None;
             if current.is_some() {
                 staging.file.name = item.name.clone();
             }

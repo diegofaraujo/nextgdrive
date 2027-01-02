@@ -28,6 +28,8 @@ struct MetaFile {
     name: String,
     target: TargetFile,
     modified_nanos: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved: Option<String>,
 }
 
 fn error(path: &Path, e: impl std::fmt::Display) -> PortError {
@@ -85,6 +87,7 @@ impl DiskStaging {
                     .as_nanos(),
             )
             .unwrap_or(u64::MAX),
+            reserved: file.reserved.as_ref().map(ToString::to_string),
         };
         let path = self.path(&file.key, "json");
         let tmp = path.with_extension("json.tmp");
@@ -115,6 +118,7 @@ fn load_meta(path: &Path) -> io::Result<StagedFile> {
             },
         },
         modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(meta.modified_nanos),
+        reserved: meta.reserved.map(DriveItemId::new),
     })
 }
 
@@ -203,7 +207,22 @@ mod tests {
                 base_version: "md5".into(),
             },
             modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789),
+            reserved: Some(DriveItemId::new("reserved")),
         }
+    }
+
+    #[test]
+    fn reads_details_saved_before_ids_were_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("k.data"), "x").unwrap();
+        fs::write(
+            dir.path().join("k.json"),
+            r#"{"key":"k","name":"a.txt","target":{"new":{"parent":"p"}},"modified_nanos":5}"#,
+        )
+        .unwrap();
+        let files = DiskStaging::open(dir.path()).unwrap().list().unwrap();
+        assert_eq!(files[0].name, "a.txt");
+        assert_eq!(files[0].reserved, None);
     }
 
     #[test]

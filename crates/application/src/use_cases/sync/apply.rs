@@ -562,6 +562,9 @@ where
             (UploadKind::New, Some(parent)) => UploadTarget::New {
                 parent,
                 name: &name,
+                // If the answer is lost, the next sync finds the same content
+                // on both sides and takes them for one file.
+                id: None,
             },
             (UploadKind::New, None) => unreachable!("new uploads have a parent"),
         };

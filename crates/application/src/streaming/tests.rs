@@ -930,6 +930,167 @@ async fn a_file_left_open_when_the_mount_ends_is_not_uploaded_again() {
     assert!(w.drive.find("docs", "a (conflict).txt").is_none());
 }
 
+// --- Uploads whose answer is lost ------------------------------------------------
+
+impl World {
+    /// Writes `new.txt` and uploads it; it reaches Drive, but the connection
+    /// drops before the answer.
+    async fn upload_without_answer(&self) -> NodeId {
+        let docs = self.docs().await;
+        let file = self.fs().create(docs, "new.txt").await.unwrap().attr.id;
+        self.fs().write(file, 0, b"text").unwrap();
+        self.fs().release(file).unwrap();
+        self.drive.lose_next_answer.store(true, Ordering::Relaxed);
+        let results = self.fs().upload_pending().await;
+        assert!(matches!(results.as_slice(), [(_, Err(_))]), "{results:?}");
+        assert!(self.drive.find("docs", "new.txt").is_some());
+        file
+    }
+
+    async fn upload_all(&self) {
+        let results = self.fs().upload_pending().await;
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        assert_eq!(self.staging.count(), 0);
+    }
+
+    /// Names in the Docs folder of Drive besides those it starts with.
+    async fn added(&self) -> Vec<String> {
+        let token = self.tokens.access_token(&self.account).await.unwrap();
+        let docs = DriveItemId::new("docs");
+        let items = self.drive.children(&token, &docs).await.unwrap();
+        items
+            .into_iter()
+            .map(|i| i.name)
+            .filter(|n| !["a.txt", "Budget", "link"].contains(&n.as_str()))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_file_whose_upload_got_no_answer_is_not_created_twice() {
+    let w = world(Duration::ZERO);
+    w.upload_without_answer().await;
+    // Until that is known, it shows once.
+    let docs = w.docs().await;
+    w.refresh().await;
+    let entries = w.fs().list(docs).await.unwrap();
+    assert_eq!(names(&entries), ["a.txt", "Budget.html", "new.txt"]);
+
+    w.upload_all().await;
+
+    assert_eq!(w.added().await, ["new.txt"]);
+    // Nor is its content sent again.
+    assert_eq!(w.drive.uploads.load(Ordering::Relaxed), 1);
+    assert_eq!(w.read_all(w.node("new.txt").await).await, "text");
+}
+
+#[tokio::test]
+async fn an_upload_without_answer_is_recognized_after_a_restart() {
+    let mut w = world(Duration::from_secs(60));
+    w.upload_without_answer().await;
+
+    w.state = StreamState::new(w.state.config);
+    assert_eq!(w.fs().recover().unwrap(), 1);
+    w.upload_all().await;
+
+    assert_eq!(w.added().await, ["new.txt"]);
+}
+
+#[tokio::test]
+async fn changes_made_after_an_upload_without_answer_go_to_the_same_file() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    let file = w.upload_without_answer().await;
+    w.fs().open_write(file, false).await.unwrap();
+    w.fs().write(file, 4, b" more").unwrap();
+    w.fs().release(file).unwrap();
+    // Renaming uploads at once.
+    w.fs()
+        .rename(docs, "new.txt", docs, "renamed.txt")
+        .await
+        .unwrap();
+    w.upload_all().await;
+
+    assert_eq!(w.added().await, ["renamed.txt"]);
+    let item = w.drive.find("docs", "renamed.txt").unwrap();
+    assert_eq!(
+        w.drive.content(item.id.as_str()).as_deref(),
+        Some("text more")
+    );
+}
+
+#[tokio::test]
+async fn deleting_after_an_upload_without_answer_leaves_nothing_in_drive() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    w.upload_without_answer().await;
+
+    w.fs().unlink(docs, "new.txt").await.unwrap();
+
+    assert!(w.added().await.is_empty());
+    w.upload_all().await;
+}
+
+#[tokio::test]
+async fn saving_over_a_file_after_an_upload_without_answer_leaves_no_copy() {
+    let w = world(Duration::from_secs(60));
+    let docs = w.docs().await;
+    w.upload_without_answer().await;
+
+    w.fs().rename(docs, "new.txt", docs, "a.txt").await.unwrap();
+    w.upload_all().await;
+
+    assert!(w.added().await.is_empty());
+    assert_eq!(w.drive.content("a").as_deref(), Some("text"));
+}
+
+#[tokio::test]
+async fn files_are_uploaded_where_chosen_ids_are_refused() {
+    let w = world(Duration::from_secs(60));
+    w.drive.refuse_ids.store(true, Ordering::Relaxed);
+    let docs = w.docs().await;
+    let file = w.fs().create(docs, "new.txt").await.unwrap().attr.id;
+    w.fs().write(file, 0, b"text").unwrap();
+    w.fs().release(file).unwrap();
+
+    w.upload_all().await;
+
+    let item = w.drive.find("docs", "new.txt").unwrap();
+    assert_eq!(w.drive.content(item.id.as_str()).as_deref(), Some("text"));
+}
+
+#[tokio::test]
+async fn a_conflict_copy_whose_upload_got_no_answer_is_not_created_twice() {
+    let w = world(Duration::from_secs(60));
+    let a = w.node("a.txt").await;
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"mine").unwrap();
+    w.drive.set_content("a", "theirs");
+    w.drive.lose_next_answer.store(true, Ordering::Relaxed);
+    let flushed = w.fs().flush(a).await.unwrap();
+    assert!(matches!(flushed, Flushed::Postponed { .. }));
+    w.fs().release(a).unwrap();
+
+    w.upload_all().await;
+
+    assert_eq!(w.added().await, ["a (conflict).txt"]);
+    assert_eq!(w.drive.content("a").as_deref(), Some("theirs"));
+}
+
+#[tokio::test]
+async fn a_file_trashed_in_drive_before_the_answer_was_known_is_uploaded_again() {
+    let w = world(Duration::from_secs(60));
+    w.upload_without_answer().await;
+    let token = w.tokens.access_token(&w.account).await.unwrap();
+    let lost = w.drive.find("docs", "new.txt").unwrap();
+    w.drive.trash(&token, &lost.id).await.unwrap();
+
+    w.upload_all().await;
+
+    assert_eq!(w.added().await, ["new.txt"]);
+    assert_ne!(w.drive.find("docs", "new.txt").unwrap().id, lost.id);
+}
+
 // --- Editing without internet ---------------------------------------------------
 
 #[tokio::test]
