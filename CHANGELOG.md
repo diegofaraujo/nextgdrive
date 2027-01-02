@@ -11,6 +11,10 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 - Building from source needs Rust 1.96 or newer (it was 1.92).
 - Updated the libraries used to talk to the desktop (tray icon, keyring, portals) to their current major versions, all on zbus 6. Accounts stay signed in.
 
+### Fixed
+
+- Flatpak: after reinstalling the system while keeping the home folder, the app did not open and only said "Incorrect secret", because the saved sign-ins could no longer be read. It now opens and asks to add each account again.
+
 ## [1.0.5] - 2027-01-02
 
 ### Fixed
