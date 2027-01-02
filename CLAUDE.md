@@ -129,7 +129,7 @@ Flatpak (`flatpak/io.github.diegofaraujo.NextGDrive.yml`, GNOME 51 runtime; `car
 
 ## Commands
 
-Build requirements: Rust ≥ 1.92 (workspace MSRV, required by gtk4-rs 0.11) and GTK ≥ 4.14 / libadwaita ≥ 1.5 dev packages (`sudo apt install libgtk-4-dev libadwaita-1-dev` on Ubuntu/Pop!_OS 24.04).
+Build requirements: Rust ≥ 1.96 (workspace MSRV; oo7 0.7 needs 1.95) and GTK ≥ 4.14 / libadwaita ≥ 1.5 dev packages (`sudo apt install libgtk-4-dev libadwaita-1-dev` on Ubuntu/Pop!_OS 24.04).
 
 ```bash
 cargo build                                   # build everything

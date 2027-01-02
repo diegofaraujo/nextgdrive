@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 nextgdrive-application = { path = "../application" }
 nextgdrive-domain = { path = "../domain" }
-oo7 = { version = "0.6.0", default-features = false, features = ["tokio", "native_crypto"] }
+oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt", "macros"] }

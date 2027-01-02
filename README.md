@@ -46,7 +46,7 @@ Releases work out of the box: no Google Cloud setup is needed. While the app awa
 
 ## Building from source
 
-Requirements: Rust 1.92 or newer, and the GTK 4 (≥ 4.14) and libadwaita (≥ 1.5) development packages. On Ubuntu or Pop!_OS 24.04:
+Requirements: Rust 1.96 or newer, and the GTK 4 (≥ 4.14) and libadwaita (≥ 1.5) development packages. On Ubuntu or Pop!_OS 24.04:
 
 ```bash
 sudo apt install libgtk-4-dev libadwaita-1-dev

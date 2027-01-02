@@ -7,7 +7,7 @@ version = "1.0.5"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/diegofaraujo/nextgdrive"
-rust-version = "1.92"
+rust-version = "1.96"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

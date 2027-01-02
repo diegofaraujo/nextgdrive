@@ -8,16 +8,16 @@ updates:
       cargo:
         update-types: [minor, patch]
     ignore:
-      # One copy of zbus: ashpd 0.14, ksni 0.4, oo7 0.7 and zbus 6 must move
-      # together, and oo7 0.7 needs Rust 1.95 (our MSRV is 1.92).
+      # One copy of zbus: ashpd, ksni, oo7 and zbus itself move to its next
+      # major version together.
       - dependency-name: zbus
         update-types: [version-update:semver-major]
       - dependency-name: ashpd
-        versions: [">=0.14"]
+        versions: [">=0.15"]
       - dependency-name: ksni
-        versions: [">=0.4"]
+        versions: [">=0.5"]
       - dependency-name: oo7
-        versions: [">=0.7"]
+        versions: [">=0.8"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -26,7 +26,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same checks, plus a build with the minimum supported Rust version (1.92).
+CI runs the same checks, plus a build with the minimum supported Rust version (1.96).
 
 ## Releases
 
