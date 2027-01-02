@@ -84,6 +84,15 @@
   </branding>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.5" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Fixed: in streamed folders, a new file could be uploaded twice when the connection dropped during the upload</li>
+          <li>Fixed: in streamed folders, a folder just created could vanish for up to a minute, and a deleted file come back, while the whole Drive was being listed</li>
+          <li>Security fixes in a library used to talk to the desktop</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.4" date="2027-01-01">
       <description>
         <ul>
