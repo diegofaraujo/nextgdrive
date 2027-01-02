@@ -3,6 +3,7 @@
 //! Drive, also offline and right after a restart.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use nextgdrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId};
@@ -30,10 +31,12 @@ pub struct IndexUpdate {
 
 /// Brings an account's index up to date: lists the whole Drive the first
 /// time (and every `REBUILD_INTERVAL`), then reads only the change feed.
+///
+/// It works through the mount's `IndexedDrive`, which knows what this
+/// computer changes in Drive while the whole Drive is being listed.
 pub struct UpdateIndex<'a, A, C, D, I> {
     tokens: &'a TokenProvider<A, C>,
-    drive: &'a D,
-    index: &'a I,
+    indexed: &'a IndexedDrive<D, I>,
 }
 
 impl<'a, A, C, D, I> UpdateIndex<'a, A, C, D, I>
@@ -43,39 +46,37 @@ where
     D: DriveService,
     I: DriveIndex,
 {
-    pub fn new(tokens: &'a TokenProvider<A, C>, drive: &'a D, index: &'a I) -> Self {
-        Self {
-            tokens,
-            drive,
-            index,
-        }
+    pub fn new(tokens: &'a TokenProvider<A, C>, indexed: &'a IndexedDrive<D, I>) -> Self {
+        Self { tokens, indexed }
     }
 
     pub async fn execute(&self, account: &Account) -> Result<IndexUpdate, AppError> {
-        let status = self.index.status(&account.id).map_err(AppError::Storage)?;
+        let IndexedDrive { drive, index, .. } = self.indexed;
+        let status = index.status(&account.id).map_err(AppError::Storage)?;
         let token = self.tokens.access_token(account).await?;
         // A build time in the future (clock changed) also rebuilds.
         let current = status.filter(|s| s.built.elapsed().is_ok_and(|age| age < REBUILD_INTERVAL));
         let Some(status) = current else {
-            self.rebuild(&token, account).await?;
+            self.indexed.start_rebuild();
+            let rebuilt = self.rebuild(&token, account).await;
+            self.indexed.end_rebuild();
+            rebuilt?;
             return Ok(IndexUpdate {
                 rebuilt: true,
                 ..IndexUpdate::default()
             });
         };
-        let changed = self
-            .drive
+        let changed = drive
             .changed_items(&token, &status.cursor)
             .await
             .map_err(AppError::Drive)?;
         if changed.drives_changed {
-            let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
-            self.index
+            let drives = drive.drives(&token).await.map_err(AppError::Drive)?;
+            index
                 .set_drives(&account.id, &drives)
                 .map_err(AppError::Storage)?;
         }
-        let folders = self
-            .index
+        let folders = index
             .apply(&account.id, &changed.changes, Some(&changed.cursor))
             .map_err(AppError::Storage)?;
         Ok(IndexUpdate {
@@ -86,26 +87,26 @@ where
     }
 
     async fn rebuild(&self, token: &AccessToken, account: &Account) -> Result<(), AppError> {
+        let drive = &self.indexed.drive;
         // The feed position is taken first, so what changes while listing
         // is read from the feed afterwards.
-        let cursor = self
-            .drive
+        let cursor = drive
             .changes_since(token, None)
             .await
             .map_err(AppError::Drive)?
             .cursor;
-        let drives = self.drive.drives(token).await.map_err(AppError::Drive)?;
+        let drives = drive.drives(token).await.map_err(AppError::Drive)?;
         let mut items = Vec::new();
-        for drive in &drives {
+        for listed in &drives {
             items.extend(
-                self.drive
-                    .items_in(token, drive)
+                drive
+                    .items_in(token, listed)
                     .await
                     .map_err(AppError::Drive)?,
             );
         }
-        self.index
-            .rebuild(&account.id, &drives, &items, &cursor, SystemTime::now())
+        self.indexed
+            .finish_rebuild(&account.id, &drives, items, &cursor)
             .map_err(AppError::Storage)
     }
 }
@@ -117,6 +118,11 @@ pub struct IndexedDrive<D, I> {
     drive: D,
     index: I,
     account: AccountId,
+    /// What this computer changed in Drive since the running rebuild began
+    /// (`None`: none runs). The rebuild may have listed those items before.
+    /// Locked while a change is recorded, so none falls between the rebuild
+    /// reading this and replacing the index.
+    during_rebuild: Mutex<Option<Vec<ItemChange>>>,
 }
 
 impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
@@ -125,6 +131,7 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
             drive,
             index,
             account,
+            during_rebuild: Mutex::new(None),
         }
     }
 
@@ -140,9 +147,56 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
     /// Ahead of the change feed. If recording fails, the feed brings the
     /// change a little later.
     fn record(&self, change: ItemChange) {
+        let mut during_rebuild = self.during_rebuild();
+        if let Some(changes) = during_rebuild.as_mut() {
+            changes.push(change.clone());
+        }
         if self.ready() {
             let _ = self.index.apply(&self.account, &[change], None);
         }
+    }
+
+    fn during_rebuild(&self) -> MutexGuard<'_, Option<Vec<ItemChange>>> {
+        self.during_rebuild
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start_rebuild(&self) {
+        *self.during_rebuild() = Some(Vec::new());
+    }
+
+    fn end_rebuild(&self) {
+        *self.during_rebuild() = None;
+    }
+
+    /// Replaces the index with what was listed, keeping what this computer
+    /// changed meanwhile: the listing may predate it, and without it a folder
+    /// just created would vanish until the feed brings it. If someone else
+    /// changed the same item later, the feed, read from before the listing,
+    /// brings that.
+    fn finish_rebuild(
+        &self,
+        account: &AccountId,
+        drives: &[Drive],
+        mut items: Vec<DriveItem>,
+        cursor: &str,
+    ) -> Result<(), PortError> {
+        let mut during_rebuild = self.during_rebuild();
+        // The last change of each item; `None` when it was removed.
+        let changed: HashMap<DriveItemId, Option<DriveItem>> = during_rebuild
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|change| match change {
+                ItemChange::Changed(item) => (item.id.clone(), Some(item)),
+                ItemChange::Removed(id) => (id, None),
+            })
+            .collect();
+        items.retain(|item| !changed.contains_key(&item.id));
+        items.extend(changed.into_values().flatten());
+        self.index
+            .rebuild(account, drives, &items, cursor, SystemTime::now())
     }
 }
 

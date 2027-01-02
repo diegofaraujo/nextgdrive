@@ -9,6 +9,7 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 ### Fixed
 
 - Streaming mode: if the connection dropped right after a new file reached Drive, before Drive's answer arrived, the file was uploaded again and there were two of it.
+- Streaming mode: what was changed on this computer while the whole Drive was being listed (when an account is first opened, and once a day) was undone on screen until the next check for changes, up to a minute later: a new folder vanished, a deleted file came back. Nothing was lost in Drive.
 
 ## [1.0.4] - 2027-01-01
 

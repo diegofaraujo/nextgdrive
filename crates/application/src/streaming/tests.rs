@@ -1405,7 +1405,7 @@ impl IndexWorld {
 
     /// Runs an index update as the mount's task does.
     async fn update(&self) -> Result<IndexUpdate, AppError> {
-        let update = UpdateIndex::new(&self.tokens, self.fake(), self.index())
+        let update = UpdateIndex::new(&self.tokens, &self.drive)
             .execute(&self.account)
             .await?;
         self.state.index_changed(&update);
@@ -1469,6 +1469,78 @@ async fn changes_in_drive_show_as_soon_as_the_feed_reports_them() {
         ["renamed.txt", "Budget.html"]
     );
     assert_eq!(w.children_calls(), 0);
+}
+
+/// Lists the whole Drive into the index, and runs `changes` after Drive was
+/// listed but before the index is replaced.
+async fn rebuild_while(w: &IndexWorld, changes: impl Future<Output = ()>) {
+    w.fake().hold_listing.store(true, Ordering::Relaxed);
+    let listed = w.fake().listings.load(Ordering::Relaxed);
+    let (update, ()) = tokio::join!(w.update(), async {
+        while w.fake().listings.load(Ordering::Relaxed) == listed {
+            tokio::task::yield_now().await;
+        }
+        changes.await;
+        w.fake().hold_listing.store(false, Ordering::Relaxed);
+    });
+    assert!(update.unwrap().rebuilt);
+}
+
+async fn docs_of(w: &IndexWorld) -> NodeId {
+    let drive = w.fs().lookup(ROOT, "My Drive").await.unwrap().unwrap();
+    let docs = w.fs().lookup(drive.attr.id, "Docs").await.unwrap();
+    docs.unwrap().attr.id
+}
+
+/// Creates a folder, trashes a file and uploads another.
+async fn change_docs(w: &IndexWorld) {
+    let docs = docs_of(w).await;
+    w.fs().mkdir(docs, "New").await.unwrap();
+    w.fs().unlink(docs, "a.txt").await.unwrap();
+    let file = w.fs().create(docs, "b.txt").await.unwrap();
+    w.fs().write(file.attr.id, 0, b"b").unwrap();
+    w.fs().flush(file.attr.id).await.unwrap();
+    w.fs().release(file.attr.id).unwrap();
+    w.fs().upload_pending().await;
+}
+
+async fn sorted_docs(w: &IndexWorld) -> Vec<String> {
+    let mut names = w.names(&["My Drive", "Docs"]).await;
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn local_changes_made_during_the_first_listing_stay_visible() {
+    let w = IndexWorld::new();
+    rebuild_while(&w, change_docs(&w)).await;
+    assert_eq!(sorted_docs(&w).await, ["Budget.html", "New", "b.txt"]);
+}
+
+#[tokio::test]
+async fn local_changes_made_during_a_later_listing_stay_visible() {
+    let w = IndexWorld::new();
+    w.update().await.unwrap();
+    w.index()
+        .set_built(&w.account.id, SystemTime::now() - REBUILD_INTERVAL);
+    rebuild_while(&w, change_docs(&w)).await;
+    assert_eq!(sorted_docs(&w).await, ["Budget.html", "New", "b.txt"]);
+}
+
+#[tokio::test]
+async fn a_later_change_by_others_during_the_listing_comes_with_the_feed() {
+    let w = IndexWorld::new();
+    rebuild_while(&w, async {
+        let docs = docs_of(&w).await;
+        w.fs()
+            .rename(docs, "a.txt", docs, "mine.txt")
+            .await
+            .unwrap();
+        w.fake().rename("a", "theirs.txt");
+    })
+    .await;
+    assert!(!w.update().await.unwrap().rebuilt);
+    assert_eq!(sorted_docs(&w).await, ["Budget.html", "theirs.txt"]);
 }
 
 #[tokio::test]
@@ -1763,7 +1835,7 @@ async fn names_kept_by_background_listings_are_recorded_too() {
 
     // Changes reach the index, and the expired listing is refreshed.
     w.fake().move_to("0a", "docs");
-    UpdateIndex::new(&w.tokens, w.fake(), w.index())
+    UpdateIndex::new(&w.tokens, &w.drive)
         .execute(&w.account)
         .await
         .unwrap();
