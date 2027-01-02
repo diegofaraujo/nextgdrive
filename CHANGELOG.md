@@ -6,10 +6,16 @@ Each release is also described in `data/io.github.diegofaraujo.NextGDrive.metain
 
 ## [Unreleased]
 
+## [1.0.5] - 2027-01-02
+
 ### Fixed
 
 - Streaming mode: if the connection dropped right after a new file reached Drive, before Drive's answer arrived, the file was uploaded again and there were two of it.
 - Streaming mode: what was changed on this computer while the whole Drive was being listed (when an account is first opened, and once a day) was undone on screen until the next check for changes, up to a minute later: a new folder vanished, a deleted file came back. Nothing was lost in Drive.
+
+### Security
+
+- Updated zbus, the library used to talk to the desktop (D-Bus), to 5.19.2, which includes security fixes.
 
 ## [1.0.4] - 2027-01-01
 
@@ -107,7 +113,8 @@ First release.
 - Tray app with notifications and start at login; command-line interface with the same features.
 - English, Portuguese (Brazil) and Spanish.
 
-[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.5...HEAD
+[1.0.5]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/diegofaraujo/nextgdrive/compare/v1.0.1...v1.0.2
