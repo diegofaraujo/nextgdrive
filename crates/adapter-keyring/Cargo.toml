@@ -16,3 +16,4 @@ oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt", "macros"] }
+tempfile = "3.27.0"

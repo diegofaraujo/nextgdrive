@@ -12,8 +12,17 @@ pub struct KeyringCredentialStore {
 
 impl KeyringCredentialStore {
     /// Connects to the keyring, asking the user to unlock it if needed.
+    ///
+    /// Inside Flatpak the tokens are in a file encrypted with a secret the
+    /// system's keyring keeps for the app, which changes if that keyring is
+    /// lost (the system was reinstalled, the home folder kept). `unchecked`:
+    /// what the old secret encrypted then counts as missing, so the user is
+    /// asked to sign in again, instead of nothing opening at all. It stays in
+    /// the file, readable again if the old secret comes back.
     pub async fn new() -> Result<Self, PortError> {
-        let keyring = oo7::Keyring::new().await.map_err(PortError::new)?;
+        let keyring = oo7::Keyring::new_unchecked()
+            .await
+            .map_err(PortError::new)?;
         keyring.unlock().await.map_err(PortError::new)?;
         Ok(Self { keyring })
     }
@@ -61,6 +70,40 @@ impl CredentialStore for KeyringCredentialStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store as inside Flatpak, where `secret` comes from the portal.
+    async fn in_file(path: &std::path::Path, secret: u8) -> KeyringCredentialStore {
+        let secret = oo7::Secret::blob([secret; 64]);
+        let keyring = oo7::Keyring::sandboxed_with_path_unchecked(path, secret)
+            .await
+            .unwrap();
+        keyring.unlock().await.unwrap();
+        KeyringCredentialStore { keyring }
+    }
+
+    #[tokio::test]
+    async fn tokens_of_a_lost_secret_are_missing_and_can_be_stored_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("default.keyring");
+        let (ana, bob) = (AccountId::new("ana"), AccountId::new("bob"));
+        let token = |t: &str| Some(RefreshToken::new(t));
+        let before = in_file(&path, 1).await;
+        before.store(&ana, &RefreshToken::new("old")).await.unwrap();
+        before.store(&bob, &RefreshToken::new("bob")).await.unwrap();
+
+        let after = in_file(&path, 2).await;
+        assert_eq!(after.load(&ana).await.unwrap(), None);
+        after.store(&ana, &RefreshToken::new("new")).await.unwrap();
+        after.delete(&bob).await.unwrap();
+
+        // Also once restarted, with tokens of both secrets in the file.
+        let after = in_file(&path, 2).await;
+        assert_eq!(after.load(&ana).await.unwrap(), token("new"));
+        // Nothing was lost for the old secret.
+        let before = in_file(&path, 1).await;
+        assert_eq!(before.load(&ana).await.unwrap(), token("old"));
+        assert_eq!(before.load(&bob).await.unwrap(), token("bob"));
+    }
 
     /// Uses the real keyring of the current session.
     #[tokio::test]
