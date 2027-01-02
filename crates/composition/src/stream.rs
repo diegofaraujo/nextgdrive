@@ -139,8 +139,7 @@ impl AccountStream {
     /// Brings the index up to date and forgets the listings it changed.
     /// Failures (e.g. offline) are told once, until it works again.
     async fn update_index(&self, failing: &mut bool) {
-        let index = &*self.services.local.index;
-        let result = UpdateIndex::new(&self.services.tokens, &self.services.drive, index)
+        let result = UpdateIndex::new(&self.services.tokens, &self.drive)
             .execute(&self.account)
             .await;
         match result {

@@ -209,6 +209,11 @@ pub struct FakeDrive {
     /// Extra pauses the next upload makes once its content is read, as when
     /// Drive is slow to answer it.
     pub next_upload_lag: AtomicUsize,
+    /// Keeps `items_in` from answering what it already listed, as when
+    /// listing a whole Drive takes long.
+    pub hold_listing: std::sync::atomic::AtomicBool,
+    /// Calls to `items_in` that have listed.
+    pub listings: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -326,6 +331,8 @@ impl FakeDrive {
             uploads: AtomicUsize::new(0),
             slow_sessions: std::sync::atomic::AtomicBool::new(false),
             next_upload_lag: AtomicUsize::new(0),
+            hold_listing: Default::default(),
+            listings: Default::default(),
         }
     }
 
@@ -593,16 +600,23 @@ impl DriveService for FakeDrive {
         drive: &Drive,
     ) -> Result<Vec<DriveItem>, PortError> {
         Self::check(token)?;
-        let state = self.state();
-        if state.failing.contains(&drive.root) {
-            return Err(PortError::new("listing failed"));
+        let items = {
+            let state = self.state();
+            if state.failing.contains(&drive.root) {
+                return Err(PortError::new("listing failed"));
+            }
+            state
+                .items
+                .values()
+                .filter(|i| i.id != drive.root)
+                .cloned()
+                .collect()
+        };
+        self.listings.fetch_add(1, Ordering::Relaxed);
+        while self.hold_listing.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
         }
-        Ok(state
-            .items
-            .values()
-            .filter(|i| i.id != drive.root)
-            .cloned()
-            .collect())
+        Ok(items)
     }
 
     async fn download<W: FileWriter>(
